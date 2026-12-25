@@ -1,0 +1,139 @@
+//! Full qwen4exp runner for device tests.
+//! usage:
+//!   qwen4_run <model.gguf> <experts-dir> --token <id> [--steps N]
+//!   qwen4_run <model.gguf> <experts-dir> --prompt "text" [--chat] [--max-new N]
+//!               [--temperature T] [--top-p P]
+
+use moteur::qwen4_model::Qwen4Model;
+use std::path::Path;
+use std::time::Instant;
+
+fn sample(logits: &[f32], temperature: f32, top_p: f32, seed: u64) -> u32 {
+    if temperature <= 0.0 {
+        let mut best = 0usize;
+        for i in 1..logits.len() { if logits[i] > logits[best] { best = i; } }
+        return best as u32;
+    }
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let mx = logits[idx[0]];
+    let mut probs = Vec::with_capacity(idx.len());
+    let mut sum = 0.0f64;
+    for &i in &idx {
+        let p = ((logits[i] - mx) / temperature).exp() as f64;
+        probs.push(p);
+        sum += p;
+    }
+    let top_p = top_p.clamp(0.0, 1.0);
+    let mut cutoff = idx.len();
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut cum = 0.0f64;
+        for (k, &p) in probs.iter().enumerate() {
+            cum += p / sum;
+            if cum >= top_p as f64 { cutoff = k + 1; break; }
+        }
+    }
+    let keep_sum: f64 = probs[..cutoff].iter().sum();
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) as u64;
+    x ^= x >> 33; x = x.wrapping_mul(0xff51afd7ed558ccd); x ^= x >> 33;
+    let r = (x as f64 / u64::MAX as f64) * keep_sum;
+    let mut acc = 0.0f64;
+    for k in 0..cutoff {
+        acc += probs[k];
+        if r <= acc { return idx[k] as u32; }
+    }
+    idx[cutoff - 1] as u32
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!("usage: {} <model.gguf> <experts-dir> [--token id --steps N | --prompt text [--chat] [--max-new N] [--temperature T] [--top-p P]]", args[0]);
+        std::process::exit(2);
+    }
+    let model_path = Path::new(&args[1]);
+    let experts_dir = Path::new(&args[2]);
+    let mut token: u32 = 248045; // <|im_start|>
+    let mut steps: usize = 1;
+    let mut prompt: Option<String> = None;
+    let mut chat = false;
+    let mut max_new: usize = 8;
+    let mut temperature: f32 = 0.0;
+    let mut top_p: f32 = 0.95;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--token" if i + 1 < args.len() => { token = args[i + 1].parse().unwrap_or(token); i += 2; }
+            "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap_or(1); i += 2; }
+            "--prompt" if i + 1 < args.len() => { prompt = Some(args[i + 1].clone()); i += 2; }
+            "--chat" => { chat = true; i += 1; }
+            "--max-new" if i + 1 < args.len() => { max_new = args[i + 1].parse().unwrap_or(8); i += 2; }
+            "--temperature" if i + 1 < args.len() => { temperature = args[i + 1].parse().unwrap_or(0.0); i += 2; }
+            "--top-p" if i + 1 < args.len() => { top_p = args[i + 1].parse().unwrap_or(0.95); i += 2; }
+            _ => i += 1,
+        }
+    }
+    let t0 = Instant::now();
+    let mut m = match Qwen4Model::new(model_path, experts_dir, 1024) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("QWEN4_OPEN_FAIL {e}"); std::process::exit(1); }
+    };
+    println!("QWEN4_OPEN_OK open_ms={} layers={} experts={} top_k={}",
+        t0.elapsed().as_millis(), m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used);
+
+    if let Some(ptext) = prompt {
+        let text = if chat { moteur::Tokenizer::chatml(None, &ptext) } else { ptext };
+        let ids = m.tokenizer.encode(&text, false);
+        if ids.is_empty() { eprintln!("QWEN4_EMPTY_PROMPT"); std::process::exit(1); }
+        let tp = Instant::now();
+        let mut logits = Vec::new();
+        for &id in &ids {
+            logits = match m.forward_token(id) {
+                Ok(v) => v,
+                Err(e) => { println!("QWEN4_PREFILL_FAIL {e}"); std::process::exit(1); }
+            };
+        }
+        let pms = tp.elapsed().as_millis().max(1);
+        println!("QWEN4_PREFILL_OK prompt_tokens={} ms={} tok_s={:.3}",
+            ids.len(), pms, ids.len() as f64 * 1000.0 / pms as f64);
+        let mut out_ids = Vec::new();
+        let mut seed = 42u64;
+        for step in 0..max_new {
+            let next = sample(&logits, temperature, top_p, seed);
+            seed = seed.wrapping_add(1);
+            if next == m.tokenizer.eos_id { println!("QWEN4_EOS step={step}"); break; }
+            out_ids.push(next);
+            let txt = m.tokenizer.token_text(next).unwrap_or("?");
+            println!("QWEN4_GEN_TOKEN step={step} id={next} text={:?}", txt);
+            if step + 1 < max_new {
+                logits = match m.forward_token(next) {
+                    Ok(v) => v,
+                    Err(e) => { println!("QWEN4_DECODE_FAIL {e}"); std::process::exit(1); }
+                };
+            }
+        }
+        println!("QWEN4_GEN_OK tokens={} text={:?}", out_ids.len(), m.tokenizer.decode(&out_ids));
+        println!("QWEN4_RUN_DONE");
+        return;
+    }
+
+    let mut cur = token;
+    for step in 0..steps {
+        let t = Instant::now();
+        let logits = match m.forward_token(cur) {
+            Ok(v) => v,
+            Err(e) => { println!("QWEN4_STEP_FAIL step={step} {e}"); std::process::exit(1); }
+        };
+        let finite = logits.iter().all(|v| v.is_finite());
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let top: Vec<String> = idx.iter().take(5).map(|&i| {
+            let txt = m.tokenizer.token_text(i as u32).unwrap_or("?").replace('\n', "\\n");
+            format!("{}:{:.3}:{}", i, logits[i], txt)
+        }).collect();
+        println!("QWEN4_STEP_OK step={step} token_in={cur} ms={} vocab={} finite={} top5=[{}]",
+            t.elapsed().as_millis(), logits.len(), finite, top.join(","));
+        cur = idx[0] as u32;
+    }
+    println!("QWEN4_RUN_DONE");
+}

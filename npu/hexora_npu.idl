@@ -1,0 +1,7 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface hexora_npu : remote_handle64 {
+   AEEResult add(in sequence<float> a, in sequence<float> b, rout sequence<float> c);
+   AEEResult ping(in uint32 value, rout uint32 out_value);
+};
