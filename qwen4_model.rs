@@ -1,0 +1,293 @@
+//! Full qwen4exp 40-layer forward assembly over streamed weights:
+//! token embedding (Q4_K) -> 4 hyper-connection streams -> per layer
+//! [PLE if layer 1] -> HC mix -> SSM/GDN or full attention -> HC combine ->
+//! HC mix FFN -> MoE (top-8 experts from tiled files + shared expert) ->
+//! HC combine -> final HC head mixer -> output head logits.
+
+use crate::attention::{attn_step, AttnState};
+use crate::experts::ExpertLayer;
+use crate::moe::moe_block;
+use crate::ple::{ple_apply, PleState};
+use crate::descriptor::{Backend, EngineDescriptor};
+use crate::engine::{Engine, EngineError, GenerationConfig, Request, TokenEvent};
+use crate::pressure::{PressureController, PressureDecision, PressureSample};
+use crate::qweights::WeightStore;
+use crate::qwen4::{validate_layout, Qwen4Config};
+use crate::ssm::{ssm_step, SsmState};
+use crate::tokenizer::Tokenizer;
+use crate::quant::dequantize;
+use std::path::{Path, PathBuf};
+
+struct LayerStates {
+    ssm: Option<SsmState>,
+    attn: Option<AttnState>,
+}
+
+pub struct Qwen4Model {
+    pub ws: WeightStore,
+    pub cfg: Qwen4Config,
+    pub tokenizer: Tokenizer,
+    experts_dir: PathBuf,
+    expert_layers: Vec<Option<ExpertLayer>>,
+    layers: Vec<LayerStates>,
+    ple_state: Option<PleState>,
+    tokens: Vec<u32>,
+    pos: usize,
+    pub max_ctx: usize,
+}
+
+fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+
+impl Qwen4Model {
+    pub fn new(path: &Path, experts_dir: &Path, max_ctx: usize) -> Result<Self, String> {
+        let ws = WeightStore::open(path)?;
+        let cfg = Qwen4Config::from_gguf(&ws.gguf)?;
+        let rep = validate_layout(&ws.gguf, &cfg)?;
+        if rep.experts != cfg.n_expert { return Err("expert count mismatch".into()); }
+        let tokenizer = Tokenizer::from_gguf(&ws.gguf)?;
+        if tokenizer.vocab_size() != cfg.n_vocab { return Err("vocab size mismatch".into()); }
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for _ in 0..cfg.n_layer { layers.push(LayerStates { ssm: None, attn: None }); }
+        let ple_state = if cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&cfg)) };
+        Ok(Self {
+            ws, cfg, tokenizer,
+            experts_dir: experts_dir.to_path_buf(),
+            expert_layers: (0..0).map(|_| None).collect(),
+            layers, ple_state, tokens: Vec::new(), pos: 0, max_ctx,
+        })
+    }
+
+    fn init_vectors(&mut self) {
+        if self.expert_layers.is_empty() {
+            self.expert_layers = (0..self.cfg.n_layer).map(|_| None).collect();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.layers = (0..self.cfg.n_layer).map(|_| LayerStates { ssm: None, attn: None }).collect();
+        self.ple_state = if self.cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&self.cfg)) };
+        self.tokens.clear();
+        self.pos = 0;
+    }
+
+    pub fn cfg_arch(&self) -> &str { "qwen4exp" }
+
+    fn token_embedding(&self, token: u32) -> Result<Vec<f32>, String> {
+        let name = "token_embd.weight";
+        let t = self.ws.tensor_info(name)?.clone();
+        if t.dims.len() < 2 || t.dims[0] as usize != self.cfg.n_embd {
+            return Err("token_embd shape mismatch".into());
+        }
+        let row = token as usize;
+        let rows = (t.elements() / self.cfg.n_embd as u64) as usize;
+        if row >= rows { return Err(format!("token {token} >= vocab {rows}")); }
+        let bytes = self.ws.row_bytes(name, row)?;
+        dequantize(t.ty, bytes, self.cfg.n_embd).map_err(|e| format!("token_embd row {row}: {e}"))
+    }
+
+    fn hc_mix(
+        &self,
+        prefix: &str,
+        res: &[f32],
+        inject_name: Option<&str>,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let dm = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let d = hc * dm;
+        if res.len() != d { return Err(format!("hc res {} != {d}", res.len())); }
+        let norm = self.ws.tensor_f32(&format!("{prefix}_norm.weight"))?;
+        if norm.len() != d { return Err(format!("{prefix}_norm {} != {d}", norm.len())); }
+        let mut xn = vec![0.0f32; d];
+        for s in 0..hc {
+            let off = s * dm;
+            let mut ss = 0.0f64;
+            for i in 0..dm { let v = res[off + i] as f64; ss += v * v; }
+            let inv = 1.0f32 / ((ss / dm as f64) as f32 + self.cfg.rms_eps).sqrt();
+            for i in 0..dm { xn[off + i] = res[off + i] * inv * norm[off + i]; }
+        }
+        let inv_hc = 1.0f32 / hc as f32;
+        let mut lo = self.ws.matvec(&format!("{prefix}_down.weight"), &xn)?;
+        for v in lo.iter_mut() { let x = *v * inv_hc; *v = silu(x); }
+        let g = self.ws.matvec(&format!("{prefix}_up.weight"), &lo)?;
+        if g.len() != d { return Err(format!("{prefix}_up output {} != {d}", g.len())); }
+        let mut mix = vec![0.0f32; dm];
+        for c in 0..dm {
+            let mut acc = 0.0f32;
+            for s in 0..hc {
+                acc += xn[s * dm + c] * sigmoid(g[s * dm + c]);
+            }
+            mix[c] = acc * inv_hc;
+        }
+        let inj = match inject_name {
+            Some(name) => self.ws.matvec(name, &xn)?,
+            None => vec![0.0f32; hc],
+        };
+        if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
+        Ok((mix, inj))
+    }
+
+    fn hc_combine(res: &mut [f32], out: &[f32], inj: &[f32], hc: usize, dm: usize) {
+        let inv = 1.0f32 / hc as f32;
+        for s in 0..hc {
+            let wt = 2.0f32 * sigmoid(inj[s] * inv);
+            let off = s * dm;
+            for i in 0..dm { res[off + i] += out[i] * wt; }
+        }
+    }
+
+    fn expert_layer(&mut self, layer: usize) -> Result<&ExpertLayer, String> {
+        self.init_vectors();
+        if self.expert_layers[layer].is_none() {
+            let path = self.experts_dir.join(format!("layer_{layer:03}.bin"));
+            let el = ExpertLayer::open(&path, self.cfg.n_expert, self.cfg.n_embd, self.cfg.expert_ff)?;
+            self.expert_layers[layer] = Some(el);
+        }
+        Ok(self.expert_layers[layer].as_ref().unwrap())
+    }
+
+    /// Forward one token, updating all recurrent/KV/PLE states; returns logits [n_vocab].
+    pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        if self.pos >= self.max_ctx { return Err(format!("context full at {}", self.max_ctx)); }
+        self.init_vectors();
+        let dm = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let d = hc * dm;
+        let emb = self.token_embedding(token)?;
+        self.tokens.push(token);
+        let mut res = vec![0.0f32; d];
+        for s in 0..hc { res[s * dm..(s + 1) * dm].copy_from_slice(&emb); }
+        let pos = self.pos;
+        for l in 0..self.cfg.n_layer {
+            let p = format!("blk.{l}");
+            if self.cfg.is_ple_layer(l) {
+                if let Some(ps) = self.ple_state.as_mut() {
+                    ple_apply(&self.ws, &self.cfg, l, ps, &mut res, &self.tokens)?;
+                }
+            }
+            let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), &res, Some(&format!("{p}.hc_attn_inject.weight")))?;
+            let out = if self.cfg.is_full_attention(l) {
+                if self.layers[l].attn.is_none() {
+                    self.layers[l].attn = Some(AttnState::new(&self.cfg, self.max_ctx));
+                }
+                attn_step(&self.ws, &self.cfg, l, self.layers[l].attn.as_mut().unwrap(), &mix, pos)?
+            } else {
+                if self.layers[l].ssm.is_none() {
+                    self.layers[l].ssm = Some(SsmState::new(&self.cfg));
+                }
+                ssm_step(&self.ws, &self.cfg, l, self.layers[l].ssm.as_mut().unwrap(), &mix)?
+            };
+            Self::hc_combine(&mut res, &out, &inj, hc, dm);
+
+            let (mix2, inj2) = self.hc_mix(&format!("{p}.hc_ffn"), &res, Some(&format!("{p}.hc_ffn_inject.weight")))?;
+            // MoE block needs a shared borrow of expert layer; open first, then call
+            let _ = self.expert_layer(l)?;
+            let experts = self.expert_layers[l].as_ref().unwrap();
+            let r = moe_block(&self.ws, experts, l, &mix2, self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff)?;
+            Self::hc_combine(&mut res, &r.output, &inj2, hc, dm);
+        }
+        // final hyper-connection head mixer (no inject)
+        let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
+        let logits = self.ws.matvec("output.weight", &cur)?;
+        self.pos += 1;
+        Ok(logits)
+    }
+}
+
+fn sample_logits(logits: &[f32], temperature: f32, top_p: f32, seed: u64) -> u32 {
+    if temperature <= 0.0 {
+        let mut best = 0usize;
+        for i in 1..logits.len() { if logits[i] > logits[best] { best = i; } }
+        return best as u32;
+    }
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let mx = logits[idx[0]];
+    let mut probs = Vec::with_capacity(idx.len());
+    let mut sum = 0.0f64;
+    for &i in &idx {
+        let p = ((logits[i] - mx) / temperature).exp() as f64;
+        probs.push(p);
+        sum += p;
+    }
+    let mut cutoff = idx.len();
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut cum = 0.0f64;
+        for (k, &p) in probs.iter().enumerate() {
+            cum += p / sum;
+            if cum >= top_p as f64 { cutoff = k + 1; break; }
+        }
+    }
+    let keep: f64 = probs[..cutoff].iter().sum();
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    x ^= x >> 33; x = x.wrapping_mul(0xff51afd7ed558ccd); x ^= x >> 33;
+    let r = (x as f64 / u64::MAX as f64) * keep;
+    let mut acc = 0.0f64;
+    for k in 0..cutoff { acc += probs[k]; if r <= acc { return idx[k] as u32; } }
+    idx[cutoff - 1] as u32
+}
+
+/// Full qwen4exp engine behind the common `Engine` trait (streaming mmap weights).
+pub struct Qwen4Engine {
+    descriptor: EngineDescriptor,
+    model: Qwen4Model,
+    pressure: PressureController,
+}
+
+impl Qwen4Engine {
+    pub fn load(
+        model_path: &Path,
+        experts_dir: &Path,
+        context_tokens: usize,
+        pressure: PressureController,
+    ) -> Result<Self, String> {
+        let model = Qwen4Model::new(model_path, experts_dir, context_tokens)?;
+        let descriptor = EngineDescriptor {
+            model_id: model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("qwen4").to_string(),
+            architecture: model.cfg_arch().to_string(),
+            quantization: "gguf+mixed".into(),
+            backend: Backend::Cpu,
+            context_tokens: context_tokens as u32,
+        };
+        Ok(Self { descriptor, model, pressure })
+    }
+    pub fn model_mut(&mut self) -> &mut Qwen4Model { &mut self.model }
+}
+
+impl Engine for Qwen4Engine {
+    fn descriptor(&self) -> &EngineDescriptor { &self.descriptor }
+    fn pressure(&mut self, sample: PressureSample) -> PressureDecision { self.pressure.update(sample) }
+    fn generate(&mut self, request: Request, sink: &mut dyn FnMut(TokenEvent)) -> Result<(), EngineError> {
+        let text = if request.prompt.contains("<|im_start|>") {
+            request.prompt.clone()
+        } else {
+            Tokenizer::chatml(None, &request.prompt)
+        };
+        let ids = self.model.tokenizer.encode(&text, false);
+        if ids.is_empty() { return Err(EngineError::InvalidRequest("empty prompt".into())); }
+        self.model.reset();
+        let mut logits = Vec::new();
+        for &id in &ids {
+            logits = self.model.forward_token(id).map_err(EngineError::InvalidRequest)?;
+        }
+        let cfg: GenerationConfig = request.config;
+        let mut out_ids = Vec::new();
+        let mut sent_len = 0usize;
+        for step in 0..cfg.max_tokens.max(1) {
+            let next = sample_logits(&logits, cfg.temperature, 0.95, 42 + step as u64);
+            if next == self.model.tokenizer.eos_id { break; }
+            out_ids.push(next);
+            let full = self.model.tokenizer.decode(&out_ids);
+            if full.len() > sent_len && full.is_char_boundary(sent_len) {
+                let delta = full[sent_len..].to_string();
+                sent_len = full.len();
+                sink(TokenEvent::Text(delta));
+            }
+            if step + 1 < cfg.max_tokens {
+                logits = self.model.forward_token(next).map_err(EngineError::InvalidRequest)?;
+            }
+        }
+        sink(TokenEvent::Finished { tokens: out_ids.len() as u32 });
+        Ok(())
+    }
+}

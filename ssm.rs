@@ -1,0 +1,222 @@
+//! qwen4exp recurrent SSM/GDN block (30 of the 40 layers).
+//! Implements the causal depthwise conv1d + SiLU + L2 norm on q/k, the
+//! gated delta-rule recurrence with f32 state, output RMSNorm and sigmoid(z)
+//! gating over streamed weights (trunk mmap, no full model load).
+
+use crate::qweights::WeightStore;
+use crate::qwen4::Qwen4Config;
+
+fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+/// Per-layer recurrent state: convolution window (dc-1 rows of cc channels)
+/// and f32 delta-rule state (nv heads x ds x ds).
+#[derive(Clone)]
+pub struct SsmState {
+    pub conv: Vec<f32>,
+    pub ssm: Vec<f32>,
+    pub conv_len: usize,
+    pub nv: usize,
+    pub ds: usize,
+    pub cc: usize,
+}
+
+impl SsmState {
+    pub fn new(cfg: &Qwen4Config) -> Self {
+        let ds = cfg.ssm_state;
+        let nv = cfg.ssm_time_step_rank;
+        let kd = cfg.ssm_groups * ds;
+        let cc = 2 * kd + cfg.ssm_inner;
+        Self {
+            conv: vec![0.0; (cfg.ssm_conv - 1).max(1) * cc],
+            ssm: vec![0.0; nv * ds * ds],
+            conv_len: cfg.ssm_conv,
+            nv,
+            ds,
+            cc,
+        }
+    }
+}
+
+/// One gated delta-rule step for one value head.
+/// State is `rows=dim` rows of `dim` floats; q/k/v are `dim` long.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_rule_step(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: f32,
+    beta: f32,
+    q_scale: f32,
+    o: &mut [f32],
+    dim: usize,
+) -> Result<(), String> {
+    if state.len() < dim * dim || q.len() < dim || k.len() < dim || v.len() < dim || o.len() < dim {
+        return Err("delta_rule_step: buffer too small".into());
+    }
+    for j in 0..dim {
+        let row = &mut state[j * dim..(j + 1) * dim];
+        let mut sk = 0.0f32;
+        for p in 0..dim {
+            row[p] *= alpha;
+            sk += row[p] * k[p];
+        }
+        let d = (v[j] - sk) * beta;
+        let mut so = 0.0f32;
+        for p in 0..dim {
+            row[p] += d * k[p];
+            so += row[p] * q[p];
+        }
+        o[j] = so * q_scale;
+    }
+    Ok(())
+}
+
+/// One token through a qwen4exp SSM/GDN layer; returns the layer output
+/// (before adding to the residual stream).
+pub fn ssm_step(
+    ws: &WeightStore,
+    cfg: &Qwen4Config,
+    layer: usize,
+    st: &mut SsmState,
+    xn: &[f32],
+) -> Result<Vec<f32>, String> {
+    let e = cfg.n_embd;
+    let ds = cfg.ssm_state;
+    let nv = cfg.ssm_time_step_rank;
+    let nkh = cfg.ssm_groups;
+    let kd = nkh * ds;
+    let inner = cfg.ssm_inner;
+    let cc = 2 * kd + inner;
+    let dc = cfg.ssm_conv;
+    if xn.len() != e { return Err(format!("ssm input {} != {e}", xn.len())); }
+    if st.cc != cc || st.ds != ds || st.nv != nv { return Err("ssm state shape mismatch".into()); }
+    let p = format!("blk.{layer}");
+
+    let mixed = ws.matvec(&format!("{p}.attn_qkv.weight"), xn)?;
+    let z = ws.matvec(&format!("{p}.attn_gate.weight"), xn)?;
+    if mixed.len() != cc || z.len() != inner {
+        return Err(format!("ssm projections {} / {} != {cc} / {inner}", mixed.len(), z.len()));
+    }
+    let beta_logits = ws.matvec(&format!("{p}.ssm_beta.weight"), xn)?;
+    let alpha_logits = ws.matvec(&format!("{p}.ssm_alpha.weight"), xn)?;
+    if beta_logits.len() != nv || alpha_logits.len() != nv {
+        return Err(format!("ssm alpha/beta {} / {} != {nv}", alpha_logits.len(), beta_logits.len()));
+    }
+    let dt_bias = ws.tensor_f32(&format!("{p}.ssm_dt.bias"))?;
+    let a = ws.tensor_f32(&format!("{p}.ssm_a"))?;
+    if dt_bias.len() != nv || a.len() != nv { return Err("ssm dt_bias/a length mismatch".into()); }
+    let mut beta = vec![0.0f32; nv];
+    let mut alpha = vec![0.0f32; nv];
+    for h in 0..nv {
+        beta[h] = sigmoid(beta_logits[h]);
+        let al = alpha_logits[h] + dt_bias[h];
+        let sp = if al > 20.0 { al } else { (1.0 + al.exp()).ln() };
+        alpha[h] = (sp * a[h]).exp();
+    }
+    let conv_w = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
+    // GGUF dims [taps, channels] -> flat [channel][tap]
+    if conv_w.len() != dc * cc { return Err(format!("ssm_conv1d {} != {}", conv_w.len(), dc * cc)); }
+    let norm_w = ws.tensor_f32(&format!("{p}.ssm_norm.weight"))?;
+    if norm_w.len() != ds { return Err(format!("ssm_norm {} != {ds}", norm_w.len())); }
+
+    // 1. causal conv1d + SiLU + L2 norm on q/k (per key head)
+    let mut conv_out = vec![0.0f32; cc];
+    let keep = dc - 1;
+    for c in 0..cc {
+        let wrow = &conv_w[c * dc..(c + 1) * dc];
+        let mut acc = 0.0f32;
+        for r in 0..keep {
+            acc += st.conv[r * cc + c] * wrow[r];
+        }
+        acc += mixed[c] * wrow[keep];
+        conv_out[c] = silu(acc);
+    }
+    // shift window (oldest..newest) and append current mixed
+    if keep > 0 {
+        if keep > 1 {
+            st.conv.copy_within(cc..keep * cc, 0);
+        }
+        st.conv[(keep - 1) * cc..keep * cc].copy_from_slice(&mixed);
+    }
+    // L2 norm q and k channels (2*kd total, heads of ds): 1 / sqrt(sum(x^2) + eps)
+    let eps = cfg.rms_eps;
+    for head in 0..nkh {
+        for block in 0..2usize {
+            let off = block * kd + head * ds;
+            let mut ss = 0.0f64;
+            for i in 0..ds { let v = conv_out[off + i] as f64; ss += v * v; }
+            let inv = 1.0f32 / ((ss as f32) + eps).sqrt();
+            for i in 0..ds { conv_out[off + i] *= inv; }
+        }
+    }
+
+    // 2. delta-rule recurrence per value head
+    let q_scale = 1.0f32 / (ds as f32).sqrt();
+    let mut att = vec![0.0f32; inner];
+    for vh in 0..nv {
+        let kh = vh % nkh;
+        let q = &conv_out[kh * ds..(kh + 1) * ds];
+        let k = &conv_out[kd + kh * ds..kd + (kh + 1) * ds];
+        let v = &conv_out[2 * kd + vh * ds..2 * kd + (vh + 1) * ds];
+        let (o, state_slice) = att.split_at_mut(vh * ds);
+        // state slice is contiguous in st.ssm
+        let sbase = vh * ds * ds;
+        let mut ovec = vec![0.0f32; ds];
+        // borrow state carefully
+        let _ = o;
+        delta_rule_step(&mut st.ssm[sbase..sbase + ds * ds], q, k, v, alpha[vh], beta[vh], q_scale, &mut ovec, ds)?;
+        // 3. gated RMS norm: rms_norm * norm_w * sigmoid(z)
+        let mean = ovec.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / ds as f64;
+        let rinv = 1.0f32 / ((mean as f32) + eps).sqrt();
+        let zoff = vh * ds;
+        for i in 0..ds {
+            att[vh * ds + i] = ovec[i] * rinv * norm_w[i] * sigmoid(z[zoff + i]);
+        }
+    }
+
+    // 4. output projection [inner -> embd]
+    ws.matvec(&format!("{p}.ssm_out.weight"), &att)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_rule_identity_first_step() {
+        let dim = 4usize;
+        let mut state = vec![0.0f32; dim * dim];
+        let q = [1.0f32, 0.0, 0.0, 0.0];
+        let k = [1.0f32, 0.0, 0.0, 0.0];
+        let v = [1.0f32, 2.0, 3.0, 4.0];
+        let mut o = vec![0.0f32; dim];
+        delta_rule_step(&mut state, &q, &k, &v, 1.0, 1.0, 1.0, &mut o, dim).unwrap();
+        // state row j = v[j] * k, output = state . q = v
+        assert_eq!(o, v);
+        assert_eq!(state[0], 1.0);
+        assert_eq!(state[dim], 2.0);
+        // second step with alpha=0, beta=0 leaves output 0 and state unchanged? alpha=0 zeroes state
+        let mut o2 = vec![0.0f32; dim];
+        delta_rule_step(&mut state, &q, &k, &v, 0.0, 0.0, 1.0, &mut o2, dim).unwrap();
+        assert_eq!(o2, [0.0f32; 4]);
+        assert!(state.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn delta_rule_decays_and_writes_back() {
+        let dim = 2usize;
+        let mut state = vec![0.0f32; 4];
+        let q = [1.0f32, 1.0];
+        let k = [1.0f32, 0.0];
+        let v = [2.0f32, 0.0];
+        let mut o = vec![0.0f32; 2];
+        delta_rule_step(&mut state, &q, &k, &v, 1.0, 1.0, 0.5, &mut o, dim).unwrap();
+        // row0: [2,0]; row1: [0,0]; dot with q = 2 * 0.5 = 1; o[1]=0
+        assert!((o[0] - 1.0).abs() < 1e-6);
+        assert_eq!(o[1], 0.0);
+        assert_eq!(state[0], 2.0);
+        assert_eq!(state[2], 0.0);
+    }
+}
