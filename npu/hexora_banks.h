@@ -6,7 +6,12 @@ static uint64_t hx_read_bytes, hx_hits, hx_groups;
 static int hx_width, hx_item;
 static int hx_prefetch, hx_ahead;
 static int hx_async, hx_layers, hx_count;
+static int hx_direct;
 static int hx_pf_depth = 4;
+static int hx_pf_pause;
+#ifndef O_DIRECT
+#define O_DIRECT 0
+#endif
 // Optional decaying-LFU replacement: hot experts stay across layers instead
 // of each layer owning a small LRU slice of the cache.
 static int hx_lfu;
@@ -61,7 +66,8 @@ int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* i
         }
     }
     if (fd<0) {
-        fd=open(path,O_RDONLY);
+        fd=open(path,O_RDONLY|(hx_direct?O_DIRECT:0));
+        if (fd<0 && hx_direct) fd=open(path,O_RDONLY);
         if (fd<0) return -2;
         if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<(off_t)bytes) {
             close(fd); return -3;
@@ -85,7 +91,7 @@ int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* i
                 same_file(&st,&e->identity)) { resident=1; break; }
         }
         if (resident) { ++hx_pred_resident; continue; }
-        if (posix_fadvise(fd,o,bytes,POSIX_FADV_WILLNEED)) {
+        if (!hx_direct && posix_fadvise(fd,o,bytes,POSIX_FADV_WILLNEED)) {
             ++hx_pred_failed; ++hx_pred_advice_errors; continue;
         }
         ++hx_pred_submitted;
@@ -184,6 +190,8 @@ static int hx_plan(int bytes, int count) {
         int d=atoi(dep);
         if (d>=0 && d<=8) hx_pf_depth=d;
     }
+    const char* dir=getenv("HEXORA_BANK_DIRECT");
+    hx_direct=dir && !strcmp(dir,"1");
     hx_count=count;
     return 1;
 }
@@ -272,8 +280,10 @@ static void* hx_pf_worker(void* arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&hx_bank_mu);
-        while (!hx_pf_stop && !hx_pf_head) pthread_cond_wait(&hx_pf_cv, &hx_bank_mu);
+        while (!hx_pf_stop && (!hx_pf_head || hx_pf_pause))
+            pthread_cond_wait(&hx_pf_cv, &hx_bank_mu);
         if (!hx_pf_head && hx_pf_stop) { pthread_mutex_unlock(&hx_bank_mu); break; }
+        if (hx_pf_pause) { pthread_mutex_unlock(&hx_bank_mu); continue; }
         HxPfJob* j = hx_pf_head;
         hx_pf_head = j->next;
         if (!hx_pf_head) hx_pf_tail = NULL;
@@ -440,7 +450,8 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
         for (int j=first;j<limit;j++) candidates[nc++]=j;
         for (int j=shared;j<hx_width;j++) candidates[nc++]=j;
     }
-    int fd=open(path,O_RDONLY);
+    int fd=open(path,O_RDONLY|(hx_direct?O_DIRECT:0));
+    if (fd<0 && hx_direct) fd=open(path,O_RDONLY);
     if (fd<0) return -3;
     struct stat before,after;
     int rc=-4;
@@ -450,6 +461,10 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     pthread_mutex_lock(&hx_bank_mu); locked=1;
     if (hx_async && layer>=0 && layer<HX_HISTORY)
         while (hx_pf_pending[layer]>0) pthread_cond_wait(&hx_pf_cv,&hx_bank_mu);
+    // Demand loads (this group call) take priority over starting new
+    // look-ahead prefetch reads; the worker resumes when we release the
+    // bank lock for the DSP transaction.
+    hx_pf_pause=1;
     uint32_t slots[HX_ROUTES];
     uint64 versions[HX_ROUTES];
     unsigned char pinned[HEX_FEXP_POOL]={0};
@@ -540,9 +555,23 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             uint64_t t1 = dq_now_ns();
             off_t offset=(off_t)((uint64_t)ids[r]*bytes);
             int have=0;
+            int direct_failed=0;
             while (have<bytes) {
                 ssize_t got=pread(fd,(char*)dst+have,bytes-have,offset+have);
                 if (got<0 && errno==EINTR) continue;
+                if (got<0 && hx_direct && !direct_failed &&
+                    (errno==EINVAL || errno==EFAULT || errno==EOPNOTSUPP)) {
+                    direct_failed=1;
+                    if (getenv("HEXORA_BANK_DEBUG"))
+                        fprintf(stderr,"HEXORA_BANK direct fallback errno=%d va=%p off=%lld len=%d\n",
+                            errno,(void*)dst,(long long)offset,bytes);
+                    close(fd);
+                    fd=open(path,O_RDONLY);
+                    if (fd<0) goto done;
+                    hx_direct=0;
+                    have=0;
+                    continue;
+                }
                 if (got<=0) goto done;
                 have+=(int)got; hx_read_bytes+=(uint64_t)got;
             }
@@ -567,6 +596,8 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     if (fstat(fd,&after) || !same_file(&before,&after)) goto done;
     hx_predict(layer,layers,bytes);
     rc=-1;
+    hx_pf_pause=0;
+    pthread_cond_broadcast(&hx_pf_cv);
     pthread_mutex_unlock(&hx_bank_mu); locked=0;
 #ifdef HX_DSPQUEUE
     if (dspqueue_enabled()) {
@@ -638,6 +669,8 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
 done:
     if (locked) {
         if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;
+        hx_pf_pause=0;
+        pthread_cond_broadcast(&hx_pf_cv);
         pthread_mutex_unlock(&hx_bank_mu);
     }
     close(fd);
