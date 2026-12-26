@@ -604,3 +604,93 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
 #ifdef HX_DENSE_BATCH
 #include "hexora_dense_batch.h"
 #endif
+
+// ---- DSP dspqueue worker (opbatch transport; original Hexora design) ----
+#include <dspqueue.h>
+static dspqueue_t g_hxq = NULL;
+static volatile int g_hxq_run = 0;
+static volatile int g_hxq_stop = 0;
+static volatile uint64_t g_hxq_id = 0;
+static qurt_thread_t g_hxq_tid;
+static void* g_hxq_stack = NULL;
+static volatile uint32_t g_hxq_msgs = 0;
+static volatile int g_hxq_rc = 0;
+
+static void hex_queue_worker(void* arg) {
+    (void)arg;
+    dspqueue_t q = NULL;
+    int rc = dspqueue_import(g_hxq_id, NULL, NULL, NULL, &q);
+    g_hxq_rc = rc;
+    if (rc != 0 || !q) { g_hxq_run = 0; return; }
+    g_hxq = q;
+    while (!g_hxq_stop) {
+        uint32_t flags = 0, nbufs = 0, mlen = 0;
+        struct dspqueue_buffer buf;
+        __builtin_memset(&buf, 0, sizeof(buf));
+        uint8_t msg[32];
+        __builtin_memset(msg, 0, sizeof(msg));
+        rc = dspqueue_read(q, &flags, 1, &nbufs, &buf, sizeof(msg), &mlen, msg, 1000);
+        if (rc == 0) {
+            ++g_hxq_msgs;
+            uint8_t rsp[192];
+            __builtin_memset(rsp, 0, sizeof(rsp));
+            uint64_t seq = 0;
+            __builtin_memcpy(&seq, msg, 8);
+            uint32_t status = 1, nb = nbufs, nt = 0, no = 0;
+            uint64_t usecs = 0x713;
+            uint32_t magic = 0x4f505333u;
+            __builtin_memcpy(rsp + 0, &seq, 8);
+            __builtin_memcpy(rsp + 24, &status, 4);
+            __builtin_memcpy(rsp + 28, &nb, 4);
+            __builtin_memcpy(rsp + 32, &nt, 4);
+            __builtin_memcpy(rsp + 36, &no, 4);
+            __builtin_memcpy(rsp + 40, &usecs, 8);
+            __builtin_memcpy(rsp + 88, &magic, 4);
+            rc = dspqueue_write(q, 0, 0, NULL, sizeof(rsp), rsp, 1000);
+            if (rc != 0) g_hxq_rc = rc;
+        } else if (rc != 0x204 && rc != 0x8000040c) {
+            g_hxq_rc = rc;
+        }
+    }
+    dspqueue_close(q);
+    g_hxq = NULL;
+    g_hxq_run = 0;
+}
+
+AEEResult __QAIC_IMPL(hexora_npu_queue_start)(remote_handle64 h, uint64 queue_id) {
+    (void)h;
+    if (g_hxq_run) return AEE_EBADSTATE;
+    if (!g_hxq_stack) g_hxq_stack = malloc(48 * 1024);
+    if (!g_hxq_stack) return AEE_ENOMEMORY;
+    g_hxq_id = queue_id;
+    g_hxq_stop = 0;
+    g_hxq_rc = 0;
+    qurt_thread_attr_t attr;
+    qurt_thread_attr_init(&attr);
+    qurt_thread_attr_set_stack_addr(&attr, g_hxq_stack);
+    qurt_thread_attr_set_stack_size(&attr, 48 * 1024);
+    qurt_thread_attr_set_name(&attr, "hexora-queue");
+    int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    if (prio < 1) prio = 1;
+    if (prio > 200) prio = 200;
+    qurt_thread_attr_set_priority(&attr, prio);
+    g_hxq_run = 1;
+    int err = qurt_thread_create(&g_hxq_tid, &attr, hex_queue_worker, NULL);
+    if (err != 0) { g_hxq_run = 0; return AEE_EFAILED; }
+    return AEE_SUCCESS;
+}
+
+AEEResult __QAIC_IMPL(hexora_npu_queue_stop)(remote_handle64 h) {
+    (void)h;
+    g_hxq_stop = 1;
+    return AEE_SUCCESS;
+}
+
+AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, int32* rc_out, uint32* run) {
+    (void)h;
+    if (!msgs || !rc_out || !run) return AEE_EBADPARM;
+    *msgs = g_hxq_msgs;
+    *rc_out = g_hxq_rc;
+    *run = (uint32)g_hxq_run;
+    return AEE_SUCCESS;
+}

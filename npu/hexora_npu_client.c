@@ -75,6 +75,19 @@ int hexora_client_close(void) {
 int hexora_client_is_open(void) { return g_h != 0 ? 1 : 0; }
 int hexora_client_open_rc(void) { return g_open_rc; }
 
+int hexora_client_queue_start(uint64_t queue_id) {
+    if (g_h == 0 && hexora_client_open() != 0) return -1;
+    return (int)hexora_npu_queue_start(g_h, queue_id);
+}
+int hexora_client_queue_stop(void) {
+    if (g_h == 0) return -1;
+    return (int)hexora_npu_queue_stop(g_h);
+}
+int hexora_client_queue_status(uint32_t* msgs, int32_t* rc_out, uint32_t* run) {
+    if (g_h == 0) return -1;
+    return (int)hexora_npu_queue_status(g_h, msgs, rc_out, run);
+}
+
 static void dense_flush_range(void* p, size_t n);
 
 // ---------------------------------------------------------------------------

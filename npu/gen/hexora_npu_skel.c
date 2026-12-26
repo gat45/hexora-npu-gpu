@@ -176,12 +176,12 @@ struct SequenceType {
    uint32_t               routSizePrimROut;
 };
 
-//byte offset from the start of the case values for
+//byte offset from the start of the case values fo
 //this unions case value array.  it MUST be aligned
-//at the alignment requrements for the descriptor
+//at the alignment requrements for the descripto
 //
 //if negative it means that the unions cases are
-//simple enumerators, so the value read from the descriptor
+//simple enumerators, so the value read from the descripto
 //can be used directly to find the correct case
 typedef union CaseValuePtr CaseValuePtr;
 union CaseValuePtr {
@@ -193,7 +193,7 @@ union CaseValuePtr {
 
 //these are only used in complex cases
 //so I pulled them out of the type definition as references to make
-//the type smaller
+//the type smalle
 struct UnionType {
    const Type           *descriptor;
    uint32_t               nCases;
@@ -274,14 +274,14 @@ struct Interface {
 
 static const Type types[4];
 static const Type types[4] = {{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4},{0x1,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x1},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8}};
-static const Parameter parameters[13] = {{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)0x0,0}}, 4,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,3,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[0]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[0]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[1]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[2]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[2]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),3,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[3]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0}};
-static const Parameter* const parameterArrays[43] = {(&(parameters[8])),(&(parameters[12])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[7])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[5])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[8])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[10])),(&(parameters[11])),(&(parameters[4])),(&(parameters[7])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[11])),(&(parameters[8])),(&(parameters[9])),(&(parameters[3])),(&(parameters[4])),(&(parameters[0])),(&(parameters[1])),(&(parameters[2]))};
-static const Method methods[15] = {{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x1),0x4,0x0,2,2,(&(parameterArrays[40])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x1,0x0),0x0,0x0,1,1,(&(parameterArrays[42])),0x1,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x1,0x0,0x0),0x4,0x4,2,2,(&(parameterArrays[38])),0x4,0x4},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x18,0x0,10,6,(&(parameterArrays[18])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x14,0x0,9,5,(&(parameterArrays[12])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x18,0x0,10,6,(&(parameterArrays[12])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x8,0x0,5,2,(&(parameterArrays[36])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x0),0xc,0x0,4,3,(&(parameterArrays[31])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x14,0x0,8,5,(&(parameterArrays[6])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x4,0x0,1,1,(&(parameterArrays[4])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x1,0x0,0x0),0x10,0x4,5,3,(&(parameterArrays[28])),0x8,0x4},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x10,0x0,4,2,(&(parameterArrays[34])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x18,0x0,9,6,(&(parameterArrays[6])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x4,0x1,0x0,0x0),0x18,0x0,11,6,(&(parameterArrays[0])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x10,0x0,8,4,(&(parameterArrays[24])),0x4,0x1}};
-static const Method* const methodArrays[19] = {&(methods[0]),&(methods[1]),&(methods[2]),&(methods[3]),&(methods[4]),&(methods[4]),&(methods[5]),&(methods[6]),&(methods[7]),&(methods[8]),&(methods[9]),&(methods[10]),&(methods[10]),&(methods[11]),&(methods[12]),&(methods[8]),&(methods[8]),&(methods[13]),&(methods[14])};
-static const char strings[326] = "tiled_ffn_rep\0routed_group\0dense_ffn576\0dense_matvec\0dense_map_nc\0tiled_matvec\0dense_batch\0dense_unmap\0slab_upload\0dense_ffn\0dense_map\0slab_free\0hvx_probe\0tiled_ffn\0out_value\0versions\0slab_ffn\0results\0ntiles\0matmul\0slots\0iters\0close\0plan\0kind\0cols\0rows\0size\0slot\0outp\0embd\0ping\0open\0dma\0inp\0ne1\0ne0\0res\0uri\0fd\0ff\0y\0x\0w\0k\0m\0b\0";
-static const uint16_t methodStrings[91] = {14,215,175,315,313,268,310,40,258,315,313,248,243,238,0,317,315,313,268,310,221,208,285,323,299,321,123,319,27,258,315,313,268,310,115,258,315,313,268,310,184,258,315,313,268,310,155,317,315,313,268,310,66,317,315,313,295,291,79,233,315,193,283,53,307,253,258,125,307,253,258,103,317,258,201,91,258,253,145,287,263,273,169,165,278,303,89,135,258,227,89};
-static const uint16_t methodStringsArrays[19] = {84,89,81,21,52,46,14,78,71,40,87,67,63,75,7,34,28,0,58};
-__QAIC_SLIM_EXPORT const Interface __QAIC_SLIM(hexora_npu_slim) = {19,&(methodArrays[0]),0,0,&(methodStringsArrays [0]),methodStrings,strings};
+static const Parameter parameters[14] = {{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)0x0,0}}, 4,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,3,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[0]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[0]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[1]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[2]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[2]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),3,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,0,0},{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)&(types[3]),(const uintptr_t)0x0}}, 9,SLIM_IFPTR32(0x4,0x8),0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,3,0}};
+static const Parameter* const parameterArrays[44] = {(&(parameters[8])),(&(parameters[12])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[7])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[5])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[8])),(&(parameters[5])),(&(parameters[6])),(&(parameters[3])),(&(parameters[4])),(&(parameters[13])),(&(parameters[4])),(&(parameters[10])),(&(parameters[11])),(&(parameters[4])),(&(parameters[7])),(&(parameters[3])),(&(parameters[3])),(&(parameters[3])),(&(parameters[11])),(&(parameters[8])),(&(parameters[9])),(&(parameters[0])),(&(parameters[1])),(&(parameters[2]))};
+static const Method methods[18] = {{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x1),0x4,0x0,2,2,(&(parameterArrays[41])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x1,0x0),0x0,0x0,1,1,(&(parameterArrays[43])),0x1,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x1,0x0,0x0),0x4,0x4,2,2,(&(parameterArrays[27])),0x4,0x4},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x18,0x0,10,6,(&(parameterArrays[18])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x14,0x0,9,5,(&(parameterArrays[12])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x18,0x0,10,6,(&(parameterArrays[12])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x8,0x0,5,2,(&(parameterArrays[39])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x0),0xc,0x0,4,3,(&(parameterArrays[34])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x14,0x0,8,5,(&(parameterArrays[6])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x4,0x0,1,1,(&(parameterArrays[4])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x1,0x0,0x0),0x10,0x4,5,3,(&(parameterArrays[31])),0x8,0x4},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x10,0x0,4,2,(&(parameterArrays[37])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x2,0x1,0x0,0x0),0x18,0x0,9,6,(&(parameterArrays[6])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x4,0x1,0x0,0x0),0x18,0x0,11,6,(&(parameterArrays[0])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x3,0x1,0x0,0x0),0x10,0x0,8,4,(&(parameterArrays[24])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x8,0x0,3,1,(&(parameterArrays[32])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x0,0x0),0x0,0x0,0,0,0,0x0,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x1,0x0,0x0),0x0,0xc,3,3,(&(parameterArrays[28])),0x1,0x4}};
+static const Method* const methodArrays[22] = {&(methods[0]),&(methods[1]),&(methods[2]),&(methods[3]),&(methods[4]),&(methods[4]),&(methods[5]),&(methods[6]),&(methods[7]),&(methods[8]),&(methods[9]),&(methods[10]),&(methods[10]),&(methods[11]),&(methods[12]),&(methods[8]),&(methods[8]),&(methods[13]),&(methods[14]),&(methods[15]),&(methods[16]),&(methods[17])};
+static const char strings[383] = "tiled_ffn_rep\0queue_status\0routed_group\0dense_ffn576\0dense_matvec\0dense_map_nc\0tiled_matvec\0queue_start\0dense_batch\0dense_unmap\0slab_upload\0queue_stop\0dense_ffn\0dense_map\0slab_free\0hvx_probe\0tiled_ffn\0out_value\0queue_id\0versions\0slab_ffn\0results\0ntiles\0matmul\0slots\0iters\0close\0msgs\0plan\0kind\0cols\0rows\0size\0slot\0outp\0embd\0ping\0open\0run\0dma\0inp\0ne1\0ne0\0res\0uri\0rc\0fd\0ff\0y\0x\0w\0k\0m\0b\0";
+static const uint16_t methodStrings[98] = {27,260,220,372,370,318,367,53,308,372,370,298,293,288,0,374,372,370,318,367,266,253,339,380,353,378,159,376,40,308,372,370,318,367,151,308,372,370,318,367,229,308,372,370,318,367,191,374,372,370,318,367,79,374,372,370,349,345,104,283,372,238,337,14,278,361,333,66,364,303,308,161,364,303,308,128,374,308,246,116,308,303,181,341,313,323,205,201,328,357,114,92,211,171,308,272,114,140};
+static const uint16_t methodStringsArrays[22] = {88,95,85,21,52,46,14,82,75,40,93,71,67,79,7,34,28,0,58,91,97,63};
+__QAIC_SLIM_EXPORT const Interface __QAIC_SLIM(hexora_npu_slim) = {22,&(methodArrays[0]),0,0,&(methodStringsArrays [0]),methodStrings,strings};
 #endif //_HEXORA_NPU_SLIM_H
 extern int adsp_mmap_fd_getinfo(int, uint32_t *);
 #ifdef __cplusplus
@@ -289,7 +289,62 @@ extern "C" {
 #endif
 _ATTRIBUTE_VISIBILITY uint32_t hexora_npu_skel_handle_invoke_qaic_version = 10051;
 _ATTRIBUTE_VISIBILITY char hexora_npu_skel_handle_invoke_uri[71+1]="file:///libhexora_npu_skel.so?hexora_npu_skel_handle_invoke&_modver=1.0";
-static __inline int _skel_method(int (*_pfn)(remote_handle64, const uint32*, int, const float*, int, float*, int, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method(int (*_pfn)(remote_handle64, uint32*, int32*, uint32*), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+   remote_arg* _praEnd = 0;
+   uint32_t _rout0[1] = {0};
+   uint32_t _rout1[1] = {0};
+   uint32_t _rout2[1] = {0};
+   uint32_t* _primROut= 0;
+   int _numIn[1] = {0};
+   int _nErr = 0;
+   _praEnd = ((_pra + REMOTE_SCALARS_INBUFS(_sc)) + REMOTE_SCALARS_OUTBUFS(_sc) + REMOTE_SCALARS_INHANDLES(_sc) + REMOTE_SCALARS_OUTHANDLES(_sc));
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INBUFS(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTBUFS(_sc)==1);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, (_pra + ((0 + 1) + (((0 + 0) + 0) + 0))) <= _praEnd);
+   _numIn[0] = (REMOTE_SCALARS_INBUFS(_sc) - 0);
+   _QAIC_ASSERT(_nErr, _pra[(_numIn[0] + 0)].buf.nLen >= 12);
+   _primROut = _pra[(_numIn[0] + 0)].buf.pv;
+   _TRY(_nErr, _pfn(_h, (uint32*)_rout0, (int32*)_rout1, (uint32*)_rout2));
+   _COPY(_primROut, 0, _rout0, 0, 4);
+   _COPY(_primROut, 4, _rout1, 0, 4);
+   _COPY(_primROut, 8, _rout2, 0, 4);
+   _QAIC_CATCH(_nErr) {}
+   return _nErr;
+}
+static __inline int _skel_method_1(int (*_pfn)(remote_handle64), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+   remote_arg* _praEnd = 0;
+   int _nErr = 0;
+   _praEnd = ((_pra + REMOTE_SCALARS_INBUFS(_sc)) + REMOTE_SCALARS_OUTBUFS(_sc) + REMOTE_SCALARS_INHANDLES(_sc) + REMOTE_SCALARS_OUTHANDLES(_sc));
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INBUFS(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTBUFS(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, (_pra + ((0 + 0) + (((0 + 0) + 0) + 0))) <= _praEnd);
+   _TRY(_nErr, _pfn(_h));
+   _QAIC_CATCH(_nErr) {}
+   return _nErr;
+}
+static __inline int _skel_method_2(int (*_pfn)(remote_handle64, uint64), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+   remote_arg* _praEnd = 0;
+   uint64_t _in0[1] = {0};
+   uint64_t* _primIn= 0;
+   int _nErr = 0;
+   _praEnd = ((_pra + REMOTE_SCALARS_INBUFS(_sc)) + REMOTE_SCALARS_OUTBUFS(_sc) + REMOTE_SCALARS_INHANDLES(_sc) + REMOTE_SCALARS_OUTHANDLES(_sc));
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INBUFS(_sc)==1);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTBUFS(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_INHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, REMOTE_SCALARS_OUTHANDLES(_sc)==0);
+   _QAIC_ASSERT(_nErr, (_pra + ((1 + 0) + (((0 + 0) + 0) + 0))) <= _praEnd);
+   _QAIC_ASSERT(_nErr, _pra[0].buf.nLen >= 8);
+   _primIn = _pra[0].buf.pv;
+   _COPY(_in0, 0, _primIn, 0, 8);
+   _TRY(_nErr, _pfn(_h, (uint64)*_in0));
+   _QAIC_CATCH(_nErr) {}
+   return _nErr;
+}
+static __inline int _skel_method_3(int (*_pfn)(remote_handle64, const uint32*, int, const float*, int, float*, int, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -328,7 +383,7 @@ static __inline int _skel_method(int (*_pfn)(remote_handle64, const uint32*, int
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_1(int (*_pfn)(remote_handle64, const uint32*, int, const uint64*, int, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_4(int (*_pfn)(remote_handle64, const uint32*, int, const uint64*, int, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -374,7 +429,7 @@ static __inline int _skel_method_1(int (*_pfn)(remote_handle64, const uint32*, i
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_2(int (*_pfn)(remote_handle64, uint32, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_5(int (*_pfn)(remote_handle64, uint32, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    char* _in1[1] = {0};
@@ -412,7 +467,7 @@ static __inline int _skel_method_2(int (*_pfn)(remote_handle64, uint32, const fl
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_3(int (*_pfn)(remote_handle64, uint32, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_6(int (*_pfn)(remote_handle64, uint32, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    char* _in1[1] = {0};
@@ -452,7 +507,7 @@ static __inline int _skel_method_3(int (*_pfn)(remote_handle64, uint32, const fl
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_4(int (*_pfn)(remote_handle64, uint32, uint64), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_7(int (*_pfn)(remote_handle64, uint32, uint64), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    uint64_t _in1[1] = {0};
@@ -472,7 +527,7 @@ static __inline int _skel_method_4(int (*_pfn)(remote_handle64, uint32, uint64),
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_5(int (*_pfn)(remote_handle64, int32, uint64, uint32*), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_8(int (*_pfn)(remote_handle64, int32, uint64, uint32*), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    uint64_t _in1[1] = {0};
@@ -499,7 +554,7 @@ static __inline int _skel_method_5(int (*_pfn)(remote_handle64, int32, uint64, u
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_6(int (*_pfn)(remote_handle64, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_9(int (*_pfn)(remote_handle64, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    uint32_t* _primIn= 0;
@@ -517,7 +572,7 @@ static __inline int _skel_method_6(int (*_pfn)(remote_handle64, uint32), remote_
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_7(int (*_pfn)(remote_handle64, const uint8*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_10(int (*_pfn)(remote_handle64, const uint8*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -544,7 +599,7 @@ static __inline int _skel_method_7(int (*_pfn)(remote_handle64, const uint8*, in
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_8(int (*_pfn)(remote_handle64, const uint32*, int, uint32*, int), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_11(int (*_pfn)(remote_handle64, const uint32*, int, uint32*, int), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -576,7 +631,7 @@ static __inline int _skel_method_8(int (*_pfn)(remote_handle64, const uint32*, i
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_9(int (*_pfn)(remote_handle64, const uint8*, int, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_12(int (*_pfn)(remote_handle64, const uint8*, int, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -619,7 +674,7 @@ static __inline int _skel_method_9(int (*_pfn)(remote_handle64, const uint8*, in
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_10(int (*_pfn)(remote_handle64, const uint8*, int, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_13(int (*_pfn)(remote_handle64, const uint8*, int, const float*, int, float*, int, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -660,7 +715,7 @@ static __inline int _skel_method_10(int (*_pfn)(remote_handle64, const uint8*, i
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_11(int (*_pfn)(remote_handle64, const float*, int, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_14(int (*_pfn)(remote_handle64, const float*, int, const float*, int, float*, int, uint32, uint32, uint32), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -703,7 +758,7 @@ static __inline int _skel_method_11(int (*_pfn)(remote_handle64, const float*, i
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_12(int (*_pfn)(remote_handle64, uint32, uint32*), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_15(int (*_pfn)(remote_handle64, uint32, uint32*), remote_handle64 _h, uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    uint32_t _in0[1] = {0};
    uint32_t _rout1[1] = {0};
@@ -728,7 +783,7 @@ static __inline int _skel_method_12(int (*_pfn)(remote_handle64, uint32, uint32*
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_13(int (*_pfn)(remote_handle64), uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_16(int (*_pfn)(remote_handle64), uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    remote_handle64 _in0[1] = {0};
    remote_arg* _praRHandleIn = _pra + REMOTE_SCALARS_INBUFS(_sc) +  REMOTE_SCALARS_OUTBUFS(_sc);
@@ -744,7 +799,7 @@ static __inline int _skel_method_13(int (*_pfn)(remote_handle64), uint32_t _sc, 
    _QAIC_CATCH(_nErr) {}
    return _nErr;
 }
-static __inline int _skel_method_14(int (*_pfn)(const char*, remote_handle64*), uint32_t _sc, remote_arg* _pra) {
+static __inline int _skel_method_17(int (*_pfn)(const char*, remote_handle64*), uint32_t _sc, remote_arg* _pra) {
    remote_arg* _praEnd = 0;
    char* _in0[1] = {0};
    uint32_t _in0Len[1] = {0};
@@ -774,43 +829,49 @@ static __inline int _skel_method_14(int (*_pfn)(const char*, remote_handle64*), 
 __QAIC_SKEL_EXPORT int __QAIC_SKEL(hexora_npu_skel_handle_invoke)(remote_handle64 _h, uint32_t _sc, remote_arg* _pra) __QAIC_SKEL_ATTRIBUTE {
    switch(REMOTE_SCALARS_METHOD(_sc)){
       case 0:
-      return _skel_method_14(__QAIC_IMPL(hexora_npu_open), _sc, _pra);
+      return _skel_method_17(__QAIC_IMPL(hexora_npu_open), _sc, _pra);
       case 1:
-      return _skel_method_13(__QAIC_IMPL(hexora_npu_close), _sc, _pra);
+      return _skel_method_16(__QAIC_IMPL(hexora_npu_close), _sc, _pra);
       case 2:
-      return _skel_method_12(__QAIC_IMPL(hexora_npu_ping), _h, _sc, _pra);
+      return _skel_method_15(__QAIC_IMPL(hexora_npu_ping), _h, _sc, _pra);
       case 3:
-      return _skel_method_11(__QAIC_IMPL(hexora_npu_matmul), _h, _sc, _pra);
+      return _skel_method_14(__QAIC_IMPL(hexora_npu_matmul), _h, _sc, _pra);
       case 4:
-      return _skel_method_10(__QAIC_IMPL(hexora_npu_tiled_matvec), _h, _sc, _pra);
+      return _skel_method_13(__QAIC_IMPL(hexora_npu_tiled_matvec), _h, _sc, _pra);
       case 5:
-      return _skel_method_10(__QAIC_IMPL(hexora_npu_tiled_ffn), _h, _sc, _pra);
+      return _skel_method_13(__QAIC_IMPL(hexora_npu_tiled_ffn), _h, _sc, _pra);
       case 6:
-      return _skel_method_9(__QAIC_IMPL(hexora_npu_tiled_ffn_rep), _h, _sc, _pra);
+      return _skel_method_12(__QAIC_IMPL(hexora_npu_tiled_ffn_rep), _h, _sc, _pra);
       case 7:
-      return _skel_method_8(__QAIC_IMPL(hexora_npu_hvx_probe), _h, _sc, _pra);
+      return _skel_method_11(__QAIC_IMPL(hexora_npu_hvx_probe), _h, _sc, _pra);
       case 8:
-      return _skel_method_7(__QAIC_IMPL(hexora_npu_slab_upload), _h, _sc, _pra);
+      return _skel_method_10(__QAIC_IMPL(hexora_npu_slab_upload), _h, _sc, _pra);
       case 9:
-      return _skel_method_2(__QAIC_IMPL(hexora_npu_slab_ffn), _h, _sc, _pra);
+      return _skel_method_5(__QAIC_IMPL(hexora_npu_slab_ffn), _h, _sc, _pra);
       case 10:
-      return _skel_method_6(__QAIC_IMPL(hexora_npu_slab_free), _h, _sc, _pra);
+      return _skel_method_9(__QAIC_IMPL(hexora_npu_slab_free), _h, _sc, _pra);
       case 11:
-      return _skel_method_5(__QAIC_IMPL(hexora_npu_dense_map), _h, _sc, _pra);
+      return _skel_method_8(__QAIC_IMPL(hexora_npu_dense_map), _h, _sc, _pra);
       case 12:
-      return _skel_method_5(__QAIC_IMPL(hexora_npu_dense_map_nc), _h, _sc, _pra);
+      return _skel_method_8(__QAIC_IMPL(hexora_npu_dense_map_nc), _h, _sc, _pra);
       case 13:
-      return _skel_method_4(__QAIC_IMPL(hexora_npu_dense_unmap), _h, _sc, _pra);
+      return _skel_method_7(__QAIC_IMPL(hexora_npu_dense_unmap), _h, _sc, _pra);
       case 14:
-      return _skel_method_3(__QAIC_IMPL(hexora_npu_dense_matvec), _h, _sc, _pra);
+      return _skel_method_6(__QAIC_IMPL(hexora_npu_dense_matvec), _h, _sc, _pra);
       case 15:
-      return _skel_method_2(__QAIC_IMPL(hexora_npu_dense_ffn), _h, _sc, _pra);
+      return _skel_method_5(__QAIC_IMPL(hexora_npu_dense_ffn), _h, _sc, _pra);
       case 16:
-      return _skel_method_2(__QAIC_IMPL(hexora_npu_dense_ffn576), _h, _sc, _pra);
+      return _skel_method_5(__QAIC_IMPL(hexora_npu_dense_ffn576), _h, _sc, _pra);
       case 17:
-      return _skel_method_1(__QAIC_IMPL(hexora_npu_routed_group), _h, _sc, _pra);
+      return _skel_method_4(__QAIC_IMPL(hexora_npu_routed_group), _h, _sc, _pra);
       case 18:
-      return _skel_method(__QAIC_IMPL(hexora_npu_dense_batch), _h, _sc, _pra);
+      return _skel_method_3(__QAIC_IMPL(hexora_npu_dense_batch), _h, _sc, _pra);
+      case 19:
+      return _skel_method_2(__QAIC_IMPL(hexora_npu_queue_start), _h, _sc, _pra);
+      case 20:
+      return _skel_method_1(__QAIC_IMPL(hexora_npu_queue_stop), _h, _sc, _pra);
+      case 21:
+      return _skel_method(__QAIC_IMPL(hexora_npu_queue_status), _h, _sc, _pra);
    }
    return AEE_EUNSUPPORTED;
 }
