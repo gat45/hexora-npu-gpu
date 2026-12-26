@@ -181,7 +181,7 @@ impl WeightStore {
             && (crate::npu::flag("HEXORA_SENSITIVE_CPU") || (crate::npu::flag("HEXORA_DENSE_BATCH") && std::env::var("HEXORA_SENSITIVE_CPU").as_deref()!=Ok("0")));
         if protect {crate::npu::note_sensitive();}
         if !protect && crate::npu::dense_requested()
-            && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0)
+            && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0 | crate::quant::GGML_TYPE_F32)
             && rows >= 32 && cols >= 32 && rows.saturating_mul(cols) >= 65_536
         {
             let epoch = crate::npu::epoch();

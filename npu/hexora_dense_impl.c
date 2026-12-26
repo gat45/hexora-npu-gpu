@@ -16,7 +16,7 @@
 #define HEXORA_NDENSE_MAP 1024
 // Unified budget: 512 dense-tensor slots [0,512), 511 expert slots and
 // 1 compact staging slot [512,1024). Host client mirrors these limits.
-#define HEXORA_DENSE_SLOTS 512
+#define HEXORA_DENSE_SLOTS 576
 static uint8_t* g_dense_va[HEXORA_NDENSE_MAP];
 static uint64_t g_dense_sz[HEXORA_NDENSE_MAP];
 
@@ -444,13 +444,53 @@ static int dense_matvec_expert576_hvx(const uint8_t* W, const float* x, float* y
     return run_quantized(W, NULL, x, y, NULL, rows, cols, 2, 8, 0);
 }
 
+#pragma clang fp contract(off)
+static void dense_matvec_f32_seq(const float* __restrict W, const float* __restrict x,
+                                 float* __restrict y, uint32 rows, uint32 cols) {
+    for (uint32 r = 0; r < rows; ++r) {
+        const float* row = W + (size_t)r * cols;
+        float sum = 0.0f;
+        for (uint32 c = 0; c < cols; ++c) {
+            float prod = row[c] * x[c];
+            sum = sum + prod;
+        }
+        y[r] = sum;
+    }
+}
+static void dense_matvec_f32_hvx(const float* __restrict Wt, const float* __restrict x,
+                                 float* __restrict y, uint32 rows, uint32 cols) {
+    for (uint32 rb = 0; rb < rows; rb += 32u) {
+        HVX_Vector acc = Q6_V_vzero();
+        for (uint32 c = 0; c < cols; ++c) {
+            HVX_Vector wv = *(const HVX_Vector*)(Wt + (size_t)c * rows + rb);
+            uint32_t bits;
+            __builtin_memcpy(&bits, &x[c], 4);
+            HVX_Vector xv = Q6_V_vsplat_R((int32_t)bits);
+            HVX_Vector prod = Q6_Vsf_vmpy_VsfVsf(wv, xv);
+            acc = Q6_Vsf_vadd_VsfVsf(acc, prod);
+        }
+        *(HVX_Vector*)(y + rb) = acc;
+    }
+}
+#pragma clang fp contract(on)
+
 AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, const float* x, int xLen,
                                                float* y, int yLen, uint32 rows, uint32 cols, uint32 kind) {
     (void)h;
     if (slot >= HEXORA_NDENSE_MAP || !g_dense_va[slot] || !x || !y) return AEE_EBADPARM;
     uint64_t required;
-    if (kind > 2 || xLen < 0 || yLen < 0 || (uint32_t)xLen < cols || (uint32_t)yLen < rows ||
-        !hx_tile_bytes(rows, cols, kind == 2 ? 1152u : 640u, 1, &required) ||
+    if (kind > 3 || xLen < 0 || yLen < 0 || (uint32_t)xLen < cols || (uint32_t)yLen < rows)
+        return AEE_EBADPARM;
+    if (kind == 3) {
+        required = (uint64_t)rows * (uint64_t)cols * 4u;
+        if (required > g_dense_sz[slot]) return AEE_EBADPARM;
+        if ((rows & 31u) == 0u)
+            dense_matvec_f32_hvx((const float*)g_dense_va[slot], x, y, rows, cols);
+        else
+            dense_matvec_f32_seq((const float*)g_dense_va[slot], x, y, rows, cols);
+        return AEE_SUCCESS;
+    }
+    if (!hx_tile_bytes(rows, cols, kind == 2 ? 1152u : 640u, 1, &required) ||
         required > g_dense_sz[slot]) return AEE_EBADPARM;
     const uint8_t* W = g_dense_va[slot];
     int ok = 0;
@@ -792,4 +832,5 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
 

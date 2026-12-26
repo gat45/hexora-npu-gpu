@@ -222,9 +222,9 @@ static void dense_flush_range(void* p, size_t n);
 // via dense_map(fd), and runs dense_matvec by slot id.
 // ---------------------------------------------------------------------------
 
-// Unified DSP mapping budget: 512 slots for dense tensors (0..511) and
+// Unified DSP mapping budget: 576 slots for dense tensors (0..575) and
 // 511 expert slots + 1 compact staging (512..1023) on the DSP side.
-#define HEX_DENSE_MAX 512
+#define HEX_DENSE_MAX 576
 
 typedef struct {
     void* base;
@@ -387,24 +387,42 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     if (ty == 12) { kind = 0; tile_bytes = 640; }
     else if (ty == 2) { kind = 1; tile_bytes = 640; }
     else if (ty == 14) { kind = 2; tile_bytes = 1152; }
+    else if (ty == 0) { kind = 3; tile_bytes = 4; }
     else return -102;
     if ((kind == 0 || kind == 2) && (cols % 256)) return -103;
-    unsigned block = kind == 1 ? 32u : 256u;
-    unsigned encoded = kind == 1 ? 18u : kind == 0 ? 144u : 210u;
-    uint64_t expected = (uint64_t)(unsigned)rows * (unsigned)(cols / block) * encoded;
+    uint64_t expected;
+    if (kind == 3) expected = (uint64_t)(unsigned)rows * (unsigned)cols * 4u;
+    else {
+        unsigned block = kind == 1 ? 32u : 256u;
+        unsigned encoded = kind == 1 ? 18u : kind == 0 ? 144u : 210u;
+        expected = (uint64_t)(unsigned)rows * (unsigned)(cols / block) * encoded;
+    }
     if (expected != (uint64_t)(unsigned)len) return -110;
     int free_idx = -1;
     for (int i = 0; i < HEX_DENSE_MAX; ++i) { if (!g_dense[i].used) { free_idx = i; break; } }
     if (free_idx < 0) return -104;
     uint32_t nk = (uint32_t)(cols / 32);
     uint32_t nct = ((uint32_t)rows + 31u) / 32u;
-    uint64_t bytes = (uint64_t)nct * nk * (uint64_t)tile_bytes;
+    uint64_t bytes = kind == 3 ? (uint64_t)rows * (uint64_t)cols * 4u
+                               : (uint64_t)nct * nk * (uint64_t)tile_bytes;
     uint64_t alloc = (bytes + 128u + 4095u) & ~(uint64_t)4095u;
     if (alloc < bytes || alloc > (uint64_t)SIZE_MAX - 4096u) return -110;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
     if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed\n", (unsigned long long)alloc); return -105; }
     memset(base, 0, (size_t)alloc);
-    if (dense_tile_tensor((uint8_t*)base, kind, rows, cols, (const uint8_t*)src) != 0) {
+    if (kind == 3) {
+        const float* s = (const float*)src;
+        float* d = (float*)base;
+        if ((rows & 31) == 0) {
+            // transposed [cols][rows] so HVX can compute 32 rows in parallel
+            // while keeping the exact per-row c-order summation.
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < cols; ++c)
+                    d[(size_t)c * (size_t)rows + (size_t)r] = s[(size_t)r * (size_t)cols + (size_t)c];
+        } else {
+            memcpy(base, src, (size_t)rows * (size_t)cols * 4u);
+        }
+    } else if (dense_tile_tensor((uint8_t*)base, kind, rows, cols, (const uint8_t*)src) != 0) {
         rpcmem_free(base); return -106;
     }
     int fd = rpcmem_to_fd(base);
@@ -514,7 +532,7 @@ int hexora_client_dense_count(void) {
 // ---------------------------------------------------------------------------
 // Unified DSP map budget: 512 dense slots (0..511) + 511 expert slots +
 // 1 compact staging (512..1023), matching HEXORA_NDENSE_MAP=1024.
-#define HEX_FEXP_POOL 511
+#define HEX_FEXP_POOL 447
 typedef struct {
     void* base;
     int fd;
@@ -769,5 +787,7 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif
+
+
 
 
