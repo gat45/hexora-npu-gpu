@@ -78,3 +78,38 @@ Source publique `ggml/src/ggml-hexagon/htp/htp-ops.h` (enum `htp_op_code`),
   pas de copies de code MobiInfer (s'inspirer uniquement).
 - Mesurer froid/chaud et par phase (HEXORA_P2/PROF) ; ne pas attribuer à une
   optimisation un gain déjà compté ailleurs.
+
+## 2026-12-26 (implementation) - corrections moteur et mesures CPH2747
+
+- Cache maintenance DSP (`npu/hexora_group_dsp.h`) : nettoyage des poids experts
+  uniquement lors d'un changement (handle, version), plus de flush global par
+  appel routed_group. Meme top5/logits (verifie device 4 steps) ; step3
+  244 -> 239 ms (~-2.0 %, +0.2 tok/s). Gains inclus dans le meme run baseline.
+- Fragmentation MoE dynamique opt-in (`HEXORA_MOE_FRAGMENT=3|4`) dans
+  `hexora_banks.h`/`moe.rs` : top-k decoupe en paquets, shared down separe.
+  255-260 ms vs 239-248 ms ; top5 identique, 0 erreur ; desactivee par defaut
+  (surcout de roundtrips).
+- Promotion des requetes necessaires (`needed_prefetch`) : les prefetchs
+  correspondant aux routes courantes passent en tete, les prefetchs errones de
+  la couche sont annules, attente conditionnelle ; compteurs `priority_hits`,
+  `needed_waits` (`HEXORA_GOV`). Correctif d'eviction des slots `busy`.
+- Gouverneur de profondeur prefetch (`HEXORA_IO_GOVERNOR=1`) : ajuste la
+  profondeur sur gaspillage/attentes, hysteresis par token ; 4 -> 2 en run
+  froid sans gain mesurable (248 vs 248 ms), opt-in.
+- Predicteur transitions par couche (`HEXORA_TRANSITIONS=1`) et lissage
+  residuel (`HEXORA_RESIDUAL_BETA=0.75`) portes sur main : top5 identique mais
+  couverture faible/attentes accrues (274/264 ms), opt-in.
+- HC fusion hybride bit-exacte (`HEXORA_HC_FUSE=1`) : op4 DSP renvoie g, la
+  sigmoide reste CPU (pas d'emulation double DSP). Protocol HCMR/HCMS
+  (`hexora_client_hc_mix_g` / `_inj_g`). Mesure 269 ms (-48 ms de gain, plus
+  lent) ; conserve opt-in en attendant optimisation du contexte queue worker.
+- Outils : `tools/placement_oracle.py` (layout coactivation Hexora + MILP
+  Inkling couts UFS/DDR/DMA/contention) et `tools/dflash_probe.py` (GGUF
+  DFlash2 separe : 5 couches, block_size=8, target_layers 20/24/28/32/36,
+  selector 256/16, sliding_window 2048, non causal ; 83 tenseurs).
+- Tests : `cargo test --offline` OK (0 echec) ; `tests/predict_advice_test.py`
+  PASS ; tools executes ; 44 bugs streaming/benchmark corriges et pousses dans
+  inkling-2-mini (364d6cc) et hexora (5d893c9, cb0e309).
+- Reste : 15 tok/s non atteint ; plancher compute ~219 ms (core 70, hc 50,
+  moe 61, head 16). Plan : noyaux v81/HMX 4-bit exacts, fusion command-group
+  par couche, prefill batch, DFlash draft separe.

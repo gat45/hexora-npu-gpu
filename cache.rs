@@ -129,8 +129,8 @@ impl ExpertCache {
 
 #[derive(Default)]
 pub struct TransitionTable {
-    /// previous-layer expert -> next-layer expert -> count
-    counts: HashMap<u32, HashMap<u32, u32>>,
+    /// (destination layer, previous-layer expert) -> next-layer expert -> count
+    counts: HashMap<(u32, u32), HashMap<u32, u32>>,
     last_layer: Option<(u32, Vec<u32>)>,
     max_entries: usize,
 }
@@ -144,10 +144,10 @@ impl TransitionTable {
         if let Some((prev_layer, prev_experts)) = &self.last_layer {
             if *prev_layer + 1 == layer {
                 for &p in prev_experts {
-                    if !self.counts.contains_key(&p) && self.counts.len() >= self.max_entries.max(1) {
+                    if !self.counts.contains_key(&(layer, p)) && self.counts.len() >= self.max_entries.max(1) {
                         continue;
                     }
-                    let row = self.counts.entry(p).or_default();
+                    let row = self.counts.entry((layer, p)).or_default();
                     for &e in experts {
                         let c = row.entry(e).or_insert(0);
                         *c = c.saturating_add(1);
@@ -163,9 +163,10 @@ impl TransitionTable {
         if *prev_layer + 1 != layer { return Vec::new(); }
         let mut score: HashMap<u32, u32> = HashMap::new();
         for p in prev {
-            if let Some(row) = self.counts.get(p) {
+            if let Some(row) = self.counts.get(&(layer, *p)) {
                 for (&e, &c) in row {
-                    *score.entry(e).or_insert(0) += c;
+                    let v = score.entry(e).or_insert(0);
+                    *v = v.saturating_add(c);
                 }
             }
         }

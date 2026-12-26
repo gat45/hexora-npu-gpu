@@ -129,6 +129,8 @@ impl ResidualMomentum {
     /// updated with the observed router logits after each MoE block.
     pub struct Predictor {
         mom: ResidualMomentum,
+        pending: Vec<Option<Vec<f32>>>,
+        beta: Option<f32>,
     }
 
     impl Predictor {
@@ -140,19 +142,41 @@ impl ResidualMomentum {
             let mut mom = ResidualMomentum::new(n_layer, 1, n_expert);
             for l in 0..n_layer { mom.set_layer_coef(l, alpha); }
             mom.set_pos_weight(0, 1.0);
-            Self { mom }
+            let beta = std::env::var("HEXORA_RESIDUAL_BETA").ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| (0.0..1.0).contains(v));
+            Self { mom, pending: vec![None; n_layer], beta }
         }
 
         /// Fused top-k expert ids for `layer` from look-ahead logits.
-        pub fn predict(&self, layer: usize, logits: &[f32], k: usize) -> Vec<i32> {
+        pub fn predict(&mut self, layer: usize, logits: &[f32], k: usize) -> Vec<i32> {
             let mut out = Vec::new();
             self.mom.predict_topk(layer, 0, logits, k, &mut out);
+            if self.beta.is_some() && layer < self.pending.len() {
+                self.pending[layer] = Some(logits.to_vec());
+            }
             out.into_iter().filter(|&i| i >= 0).collect()
         }
 
         /// Record the real router logits for this layer as next-step residual.
         pub fn observe(&mut self, layer: usize, logits: &[f32]) {
-            self.mom.store(layer, 0, logits);
+            if let Some(beta) = self.beta {
+                let Some(Some(raw)) = self.pending.get_mut(layer).map(Option::take) else { return };
+                if logits.len() != self.mom.n_expert || raw.len() != logits.len() { return; }
+                let base = self.mom.offset(layer, 0);
+                let mut error = Vec::with_capacity(logits.len());
+                for (i, (&z, guess)) in logits.iter().zip(raw).enumerate() {
+                    let delta = z - guess;
+                    let v = if self.mom.valid[layer] {
+                        beta * self.mom.residual[base + i] + (1.0 - beta) * delta
+                    } else { delta };
+                    if !v.is_finite() { return; }
+                    error.push(v);
+                }
+                self.mom.store(layer, 0, &error);
+            } else {
+                self.mom.store(layer, 0, logits);
+            }
         }
     }
 

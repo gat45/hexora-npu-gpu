@@ -886,7 +886,8 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, c
         // Large matvecs stream weight tiles into VTCM with a DMA double
         // buffer (same path as dense_batch), which avoids DDR latency on
         // every HVX load. Small products use the direct path.
-        if (hx_vt_init() >= 1) {
+        const char *novt = getenv("HEXORA_NO_VT_DMA");
+        if (!(novt && *novt && strcmp(novt, "0") != 0) && hx_vt_init() >= 1) {
             ok = hx_stream(&g_hx_vt[0], W, q, y, rows, cols, kind);
         }
     }
@@ -1814,20 +1815,25 @@ static void hex_queue_worker(void* arg) {
                     __builtin_memcpy(&islot, bp + 28, 4); __builtin_memcpy(&irows, bp + 32, 4);
                     __builtin_memcpy(&ikind, bp + 36, 4); __builtin_memcpy(&y2off, bp + 40, 4);
                     __builtin_memcpy(&magic, bp + 100, 4);
-                    int with_inj = magic == 0x48434d58u;
+                    int old_inj = magic == 0x48434d58u;
+                    int raw_noinj = magic == 0x48434d59u;
+                    int raw_inj = magic == 0x48434d5au;
+                    int raw = raw_noinj || raw_inj;
+                    int with_inj = old_inj || raw_inj;
                     uint64_t d = (uint64_t)dm * hc;
+                    uint64_t out_bytes = (raw ? d : (uint64_t)dm) * 4u;
                     int inj_ok = 1;
                     if (with_inj) {
                         if (irows != hc || ikind != 4u || islot >= HEXORA_NDENSE_MAP ||
                             !g_dense_va[islot] ||
                             (uint64_t)irows * (d / 256u) * 144u > g_dense_sz[islot] ||
                             y2off + (uint64_t)hc * 4u > buf.size || (y2off & 3u)) inj_ok = 0;
-                        else if (y2off + (uint64_t)hc * 4u > yoff && y2off < yoff + (uint64_t)dm * 4u) inj_ok = 0;
+                        else if (y2off + (uint64_t)hc * 4u > yoff && y2off < yoff + out_bytes) inj_ok = 0;
                     }
                     if (dm >= 1u && dm <= 2048u && hc >= 1u && hc <= 4u && low >= 1u && low <= 512u &&
                         dslot < HEXORA_NDENSE_MAP && uslot < HEXORA_NDENSE_MAP &&
                         g_dense_va[dslot] && g_dense_va[uslot] && inj_ok &&
-                        yoff + (uint64_t)dm * 4u <= buf.size && (uint64_t)xoff + d * 4u <= yoff) {
+                        yoff + out_bytes <= buf.size && (uint64_t)xoff + d * 4u <= yoff) {
                         static float* hx_xn = NULL;
                         static float* hx_lo = NULL;
                         static float* hx_g = NULL;
@@ -1858,9 +1864,14 @@ static void hex_queue_worker(void* arg) {
                                     (int)d, (uint32_t)d, low, uk);
                             }
                             if (r == AEE_SUCCESS) {
-                                float inv = 1.0f / (float)hc;
-                                hx_hc_combine_exact(xn, hx_g, mix, dm, hc, inv);
-                                status = 1u;
+                                if (raw) {
+                                    __builtin_memcpy(mix, hx_g, (size_t)(d * 4u));
+                                    status = 1u;
+                                } else {
+                                    float inv = 1.0f / (float)hc;
+                                    hx_hc_combine_exact(xn, hx_g, mix, dm, hc, inv);
+                                    status = 1u;
+                                }
                             }
 op4_done: ;
                         }

@@ -130,7 +130,9 @@ pub fn moe_block_pre(
         let layers=ws.gguf.str("general.architecture")
             .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
         let mut gs = None;
-        if crate::npu::env_flag("HEXORA_OPBATCH", true) {
+        let fragment = std::env::var("HEXORA_MOE_FRAGMENT").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        if !(1..ids.len()).contains(&fragment) && crate::npu::env_flag("HEXORA_OPBATCH", true) {
             if let Some(h) = ws.dense_handle(&format!("{p}.ffn_down_shexp.weight")) {
                 if let Some((gr, sh)) = crate::npu::routed_group_shared(
                     &experts.path_str(), layer, layers as usize, &ids, experts.expert_stride(),

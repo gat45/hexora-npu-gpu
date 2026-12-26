@@ -30,6 +30,7 @@ pub struct Qwen4Model {
     expert_layers: Vec<Option<ExpertLayer>>,
     layers: Vec<LayerStates>,
     ple_state: Option<PleState>,
+    transitions: Option<crate::cache::TransitionTable>,
     predictor: Option<crate::lookahead::Predictor>,
     tokens: Vec<u32>,
     pos: usize,
@@ -53,8 +54,10 @@ impl Qwen4Model {
         let stride = (cfg.n_embd / 32) * (cfg.expert_ff / 32) * 1728;
         // MobiInfer enables expert look-ahead prefetch by default when the
         // bank/chunk path is active; HEXORA_PREDICT=0 disables it.
+        let transitions = crate::npu::env_flag("HEXORA_TRANSITIONS", false)
+            .then(|| crate::cache::TransitionTable::with_limit(16384));
         let pred_default = crate::npu::available() && crate::npu::group_requested();
-        let predictor = if crate::npu::env_flag("HEXORA_PREDICT", pred_default) && cfg.n_expert > 0
+        let predictor = if transitions.is_none() && crate::npu::env_flag("HEXORA_PREDICT", pred_default) && cfg.n_expert > 0
             && (Self::bank_needs_prediction(cfg.n_layer, cfg.n_used, cfg.n_expert, stride)
                 || crate::npu::flag("HEXORA_PREDICT_ALWAYS")) {
             Some(crate::lookahead::Predictor::new(cfg.n_layer, cfg.n_expert))
@@ -63,7 +66,7 @@ impl Qwen4Model {
             ws, cfg, tokenizer,
             experts_dir: experts_dir.to_path_buf(),
             expert_layers: (0..0).map(|_| None).collect(),
-            layers, ple_state, predictor, tokens: Vec::new(), pos: 0, max_ctx,
+            layers, ple_state, transitions, predictor, tokens: Vec::new(), pos: 0, max_ctx,
         })
     }
 
@@ -83,6 +86,9 @@ impl Qwen4Model {
         self.ple_state = if self.cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&self.cfg)) };
         if self.predictor.is_some() {
             self.predictor = Some(crate::lookahead::Predictor::new(self.cfg.n_layer, self.cfg.n_expert));
+        }
+        if self.transitions.is_some() {
+            self.transitions = Some(crate::cache::TransitionTable::with_limit(16384));
         }
         self.tokens.clear();
         self.pos = 0;
@@ -131,19 +137,31 @@ impl Qwen4Model {
             let down = format!("{prefix}_down.weight");
             let up = format!("{prefix}_up.weight");
             if let (Some(dh), Some(uh)) = (self.ws.dense_handle(&down), self.ws.dense_handle(&up)) {
+                let d = dm * hc;
+                let mut g = vec![0.0f32; d];
+                let mut inj = vec![0.0f32; hc];
+                let mut got = false;
                 if let Some(iname) = inject_name {
                     if let Some(ih) = self.ws.dense_handle(iname) {
-                        let mut mix = vec![0.0f32; dm];
-                        let mut inj = vec![0.0f32; hc];
-                        if crate::npu::hc_mix_inj(dh, uh, ih, &xn, dm, hc, &mut mix, &mut inj) {
-                            return Ok((mix, inj));
+                        if crate::npu::hc_mix_inj_g(dh, uh, ih, &xn, dm, hc, &mut g, &mut inj) {
+                            got = true;
                         }
                     }
-                } else {
+                } else if crate::npu::hc_mix_g(dh, uh, &xn, dm, hc, &mut g) {
+                    got = true;
+                }
+                if got {
+                    // La combinaison sigmoide reste sur le CPU (expf natif)
+                    // pour eviter l'emulation double exacte sur le DSP.
                     let mut mix = vec![0.0f32; dm];
-                    if crate::npu::hc_mix(dh, uh, &xn, dm, hc, &mut mix) {
-                        return Ok((mix, vec![0.0f32; hc]));
+                    for c in 0..dm {
+                        let mut acc = 0.0f32;
+                        for s in 0..hc {
+                            acc += xn[s * dm + c] * sigmoid(g[s * dm + c]);
+                        }
+                        mix[c] = acc * inv_hc;
                     }
+                    return Ok((mix, inj));
                 }
             }
         }
@@ -342,6 +360,22 @@ impl Qwen4Model {
             let r = crate::moe::moe_block_pre(&self.ws, experts, l, &mix2,
                 self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff, pre)?;
             t_moe += router_elapsed + _tmo.elapsed();
+            if let Some(table) = self.transitions.as_mut() {
+                let _tpred = std::time::Instant::now();
+                let actual: Vec<u32> = r.routes.iter().map(|r| r.0 as u32).collect();
+                table.observe(l as u32, &actual);
+                let next = l + 1;
+                if next < self.cfg.n_layer && crate::npu::available() && crate::npu::group_requested() {
+                    let ids = table.predict(next as u32, self.cfg.n_used);
+                    if !ids.is_empty() {
+                        let next_path = self.experts_dir.join(format!("layer_{next:03}.bin"));
+                        let _ = crate::npu::advise(&next_path.to_string_lossy(), next,
+                            self.cfg.n_layer, &ids, experts.expert_stride());
+                        if debug_pred { next_pred = Some(ids); }
+                    }
+                }
+                crate::prof::add(&crate::prof::PRED, _tpred);
+            }
             if debug_pred && !pending_pred.is_empty() {
                 let hit = r.routes.iter().filter(|(i, _)| pending_pred.contains(&(*i as u32))).count();
                 eprintln!("HX_PRED pos={pos} layer={l} k={} overlap={hit} pred={:?} actual={:?}",

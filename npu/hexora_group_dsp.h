@@ -28,14 +28,38 @@ AEEResult __QAIC_IMPL(hexora_npu_routed_group)(remote_handle64 h,
         }
         for (int j=0;j<i;j++) if (slots[j]==s) return AEE_EBADPARM;
     }
-    // One conservative global maintenance operation for the entire transaction.
-    qurt_mem_cache_clean((qurt_addr_t)0,(qurt_size_t)0,
-        QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL,QURT_MEM_DCACHE);
+    // Weights are immutable between version changes.  Remember which
+    // (handle, version) ranges are already visible to the DSP so repeated
+    // expert calls do not re-clean ~1.7 MiB per expert every token.
+    static struct { uint32_t handle; uint64_t version; } cleaned[512];
+    static int cleaned_next = 0;
+    int need_sync = 0;
     for (int i=0;i<n;i++) {
-        const uint8_t* w=wp[i];
-        for (size_t j=0;j<required;j+=64) Q6_dccleaninva_A((void*)(w+j));
+        uint32_t h = slots[i];
+        uint64_t ver = versions[i];
+        int found = 0;
+        for (int k=0;k<512;k++) {
+            if (cleaned[k].handle == h) {
+                found = 1;
+                if (cleaned[k].version != ver) {
+                    const uint8_t* w = wp[i];
+                    for (size_t j=0;j<required;j+=64) Q6_dccleaninva_A((void*)(w+j));
+                    cleaned[k].version = ver;
+                    need_sync = 1;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            const uint8_t* w = wp[i];
+            for (size_t j=0;j<required;j+=64) Q6_dccleaninva_A((void*)(w+j));
+            int slot = cleaned_next++ & 511;
+            cleaned[slot].handle = h;
+            cleaned[slot].version = ver;
+            need_sync = 1;
+        }
     }
-    HX_GROUP_SYNC();
+    if (need_sync) HX_GROUP_SYNC();
     Q8XBlock* q=prepare_x(x,embd);
     float* tmp=(float*)malloc((size_t)ff*2*sizeof(float));
     if (!q || !tmp) { free(q); free(tmp); return AEE_EFAILED; }
@@ -47,7 +71,8 @@ AEEResult __QAIC_IMPL(hexora_npu_routed_group)(remote_handle64 h,
     HxTransfer* ta = &g_hx_vt[0];
     HxTransfer* tb = &g_hx_vt[1];
     int vtcm = 0;
-    if (required <= 2u*HX_HALF_BYTES) {
+    const char *novt = getenv("HEXORA_GROUP_NO_VTCM");
+    if (!(novt && *novt && strcmp(novt, "0") != 0) && required <= 2u*HX_HALF_BYTES) {
         int have = hx_vt_init();
         if (have >= 1) vtcm = 1;
         if (have >= 2) vtcm = 2;

@@ -8,6 +8,8 @@ static int hx_prefetch, hx_ahead;
 static int hx_async, hx_layers, hx_count;
 static int hx_direct;
 static int hx_pf_depth = 4;
+static int hx_pf_governor, hx_pf_gov_tokens;
+static uint64_t hx_pf_waste_bytes, hx_pf_needed_waits, hx_pf_priority_hits;
 static int hx_pf_pause;
 #ifndef O_DIRECT
 #define O_DIRECT 0
@@ -155,6 +157,8 @@ static void hx_reset_plan(void) {
     hx_pred_prefetched=hx_pred_prefetch_bytes=0;
     hx_pred_unused_loaded=hx_pred_evicted_unused=hx_pred_dup_skipped=0;
     hx_pred_late_wait_ns=0;
+    hx_pf_waste_bytes=0; hx_pf_needed_waits=0; hx_pf_priority_hits=0;
+    hx_pf_gov_tokens=0;
     hx_hits_ahead=hx_hints=hx_advice_errors=0;
     hx_width=hx_item=0;
     hx_read_bytes=hx_hits=hx_groups=0;
@@ -194,6 +198,8 @@ static int hx_plan(int bytes, int count) {
         int d=atoi(dep);
         if (d>=0 && d<=8) hx_pf_depth=d;
     }
+    const char* gov=getenv("HEXORA_IO_GOVERNOR");
+    hx_pf_governor = gov && !strcmp(gov,"1");
     const char* dir=getenv("HEXORA_BANK_DIRECT");
     hx_direct=dir && !strcmp(dir,"1");
     hx_count=count;
@@ -266,12 +272,14 @@ static int hx_map_entry(FEnt* e,int bytes) {
 // depth limits how many predicted experts are prefetched per advice.
 #include <pthread.h>
 typedef struct HxPfJob {
-    int slot, layer, bytes;
+    int slot, layer, bytes, needed;
     off_t off;
     int fd;
     struct stat identity;
     struct HxPfJob* next;
 } HxPfJob;
+static HxPfJob* hx_pf_cur;
+static int hx_pf_needed;
 static pthread_mutex_t hx_bank_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t hx_pf_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t hx_pf_tid;
@@ -291,6 +299,7 @@ static void* hx_pf_worker(void* arg) {
         HxPfJob* j = hx_pf_head;
         hx_pf_head = j->next;
         if (!hx_pf_head) hx_pf_tail = NULL;
+        hx_pf_cur = j;
         pthread_mutex_unlock(&hx_bank_mu);
         uint8_t* dst = (uint8_t*)g_fexp[j->slot].base;
         int ok = 1;
@@ -319,6 +328,11 @@ static void* hx_pf_worker(void* arg) {
         }
         e->busy = 0;
         e->pend_off = 0;
+        if (j->needed) {
+            j->needed = 0;
+            if (hx_pf_needed > 0) hx_pf_needed--;
+        }
+        hx_pf_cur = NULL;
         if (j->layer >= 0 && j->layer < HX_HISTORY && hx_pf_pending[j->layer] > 0)
             hx_pf_pending[j->layer]--;
         pthread_cond_broadcast(&hx_pf_cv);
@@ -350,6 +364,8 @@ static void hx_pf_shutdown(void) {
         j = n;
     }
     hx_pf_head = hx_pf_tail = NULL;
+    hx_pf_cur = NULL;
+    hx_pf_needed = 0;
     memset(hx_pf_pending, 0, sizeof(hx_pf_pending));
 }
 
@@ -419,7 +435,7 @@ static void hx_pf_schedule(int layer, int bytes) {
         e->prefetched = 0;
         e->busy = 1;
         e->pend_off = (long long)off;
-        job->slot = victim; job->layer = layer; job->bytes = bytes;
+        job->slot = victim; job->layer = layer; job->bytes = bytes; job->needed = 0;
         job->off = off; job->fd = fd; job->identity = p->identity; job->next = NULL;
         if (hx_pf_tail) hx_pf_tail->next = job; else hx_pf_head = job;
         hx_pf_tail = job;
@@ -474,9 +490,11 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     if (fstat(fd,&before) || !S_ISREG(before.st_mode) || before.st_size<bytes) goto done;
     hx_layers=layers;
     pthread_mutex_lock(&hx_bank_mu); locked=1;
-    if (hx_async && layer>=0 && layer<HX_HISTORY && hx_pf_pending[layer]>0) {
-        // Correctly predicted expert still in flight when demand arrives:
-        // count the requested routes that are not ready yet, then wait.
+    if (hx_async && layer>=0 && layer<HX_HISTORY &&
+        (hx_pf_pending[layer]>0 || (hx_pf_cur && hx_pf_cur->layer==layer))) {
+        // Promotion des requetes necessaires: seuls les experts reellement
+        // demandes par le routeur passent en tete et sont attendus; les
+        // prefetchs errones restent derriere (needed_prefetch MobiInfer).
         int sfirst = hx_width * layer / hx_layers;
         int slimit = hx_width * (layer + 1) / hx_layers;
         for (int r = 0; r < count; r++) {
@@ -486,9 +504,59 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                 if (e->busy && e->pend_off == (long long)off) { ++hx_pred_late; break; }
             }
         }
-        uint64_t w0 = dq_now_ns();
-        while (hx_pf_pending[layer]>0) pthread_cond_wait(&hx_pf_cv,&hx_bank_mu);
-        hx_pred_late_wait_ns += dq_now_ns() - w0;
+        // Reordonne la file: jobs correspondant a (layer, offset demande) en tete;
+        // les prefetchs errones de cette couche sont annules pour liberer leurs slots.
+        HxPfJob *need_h=NULL,*need_t=NULL,*oth_h=NULL,*oth_t=NULL;
+        for (HxPfJob* j=hx_pf_head;j; ) {
+            HxPfJob* nx=j->next; j->next=NULL;
+            int want=0;
+            if (j->layer==layer) {
+                for (int r=0;r<count;r++)
+                    if (j->off==(off_t)((uint64_t)ids[r]*(uint64_t)bytes)) { want=1; break; }
+            }
+            if (j->layer==layer && !want) {
+                FEnt* e=&g_fexp[j->slot];
+                e->busy=0; e->pend_off=0;
+                if (hx_pf_pending[layer]>0) hx_pf_pending[layer]--;
+                close(j->fd); free(j);
+                j=nx; continue;
+            }
+            if (want && !j->needed) { j->needed=1; ++hx_pf_priority_hits; }
+            if (want) { if(need_t) need_t->next=j; else need_h=j; need_t=j; }
+            else { if(oth_t) oth_t->next=j; else oth_h=j; oth_t=j; }
+            j=nx;
+        }
+        int needed=0;
+        for (HxPfJob* j=need_h;j;j=j->next) if(j->needed) ++needed;
+        HxPfJob* cur_wait=NULL;
+        if (hx_pf_cur && hx_pf_cur->layer==layer) {
+            HxPfJob* j=hx_pf_cur;
+            int want=0;
+            for (int r=0;r<count;r++)
+                if (j->off==(off_t)((uint64_t)ids[r]*(uint64_t)bytes)) { want=1; break; }
+            if (want) {
+                if (!j->needed) { j->needed=1; ++hx_pf_priority_hits; }
+                ++needed;
+            } else {
+                cur_wait=j;
+            }
+        }
+        hx_pf_head=need_h; hx_pf_tail=need_t;
+        if (oth_h) {
+            if (need_t) need_t->next=oth_h; else hx_pf_head=oth_h;
+            if (!oth_t) oth_t=oth_h;
+            hx_pf_tail=oth_t;
+        }
+        if (needed>0 || cur_wait) {
+            hx_pf_needed=needed;
+            pthread_cond_signal(&hx_pf_cv);
+            uint64_t w0=dq_now_ns();
+            while (hx_pf_needed>0 || (cur_wait && hx_pf_cur==cur_wait))
+                pthread_cond_wait(&hx_pf_cv,&hx_bank_mu);
+            uint64_t dw=dq_now_ns()-w0;
+            hx_pred_late_wait_ns+=dw;
+            if (dw>0) ++hx_pf_needed_waits;
+        }
     }
     // Demand loads (this group call) take priority over starting new
     // look-ahead prefetch reads; the worker resumes when we release the
@@ -566,7 +634,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             if (hx_lfu) {
                 for (int k=0;k<nc;k++) {
                     int j=candidates[k];
-                    if (pinned[j]) continue;
+                    if (pinned[j] || g_fexp[j].busy) continue;
                     if (!g_fexp[j].valid) { i=j; break; }
                     if (i<0 || hx_uses[j]<hx_uses[i] ||
                         (hx_uses[j]==hx_uses[i] && g_fexp[j].stamp<g_fexp[i].stamp)) i=j;
@@ -575,7 +643,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                 for (int k=0;k<nc;k++) {
                     int j=candidates[k];
                     if (k==limit-first && i>=0) break;
-                    if (pinned[j]) continue;
+                    if (pinned[j] || g_fexp[j].busy) continue;
                     if (!g_fexp[j].valid) { i=j; break; }
                     if (i<0 || g_fexp[j].stamp<g_fexp[i].stamp) i=j;
                 }
@@ -645,58 +713,92 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     hx_pf_pause=0;
     pthread_cond_broadcast(&hx_pf_cv);
     pthread_mutex_unlock(&hx_bank_mu); locked=0;
+    int total=count, width=count;
+    const char *frag=getenv("HEXORA_MOE_FRAGMENT");
+    if (shared_handle<0 && frag && frag[0]>='1' && frag[0]<='8' && !frag[1] &&
+        frag[0]-'0'<width) width=frag[0]-'0';
+    for (int base=0;base<total;base+=width) {
+        count=total-base<width?total-base:width;
+        uint32_t *slot_part=slots+base;
+        uint64 *version_part=versions+base;
+        float *out_part=y+(size_t)base*embd;
+        rc=-1;
 #ifdef HX_DSPQUEUE
-    if (dspqueue_enabled()) {
-        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
-        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
-        if (xneed > need) need = xneed;
-        if (shared_handle < 0 && need <= HEX_DQ_BYTES && dq_init() == 0) {
-            memcpy(g_dqbuf, slots, (size_t)count * sizeof(uint32_t));
-            memcpy((uint8_t*)g_dqbuf + 64, versions, (size_t)count * sizeof(uint64_t));
-            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
-            uint8_t rsp[192];
-            if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u, (uint32_t)need, rsp) == 0) {
-                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
-                rc = 0;
-            }
-        } else if (shared_handle >= 0 && dq_init() == 0) {
-            // One opbatch (op 5) executes the routed experts and the shared
-            // expert down projection back to back in a single dspqueue roundtrip.
-            uint64_t slots_off = 256u, vers_off = 320u, xg_off = 512u;
-            uint64_t xs_off = (xg_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t yg_off = (xs_off + (uint64_t)shared_cols * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t ys_off = (yg_off + (uint64_t)count * (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t need2 = ys_off + (uint64_t)shared_rows * 4u;
-            if (need2 <= HEX_DQ_BYTES) {
-                uint8_t* buf = (uint8_t*)g_dqbuf;
-                memset(buf, 0, 512);
-                uint32_t nops = 2u;
-                uint32_t d0[10] = { 2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
-                    (uint32_t)xg_off, (uint32_t)yg_off, (uint32_t)slots_off, (uint32_t)vers_off, 0u };
-                uint32_t d1[10] = { 3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols, (uint32_t)shared_rows,
-                    (uint32_t)sde->kind, (uint32_t)xs_off, (uint32_t)ys_off, 0u, 0u, 0u };
-                memcpy(buf, &nops, 4);
-                memcpy(buf + 32u, d0, 40u);
-                memcpy(buf + 96u, d1, 40u);
-                memcpy(buf + slots_off, slots, (size_t)count * sizeof(uint32_t));
-                memcpy(buf + vers_off, versions, (size_t)count * sizeof(uint64_t));
-                memcpy(buf + xg_off, x, (size_t)embd * sizeof(float));
-                memcpy(buf + xs_off, sh_x, (size_t)shared_cols * sizeof(float));
+        if (dspqueue_enabled()) {
+            uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
+            uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
+            if (xneed > need) need = xneed;
+            if (shared_handle < 0 && need <= HEX_DQ_BYTES && dq_init() == 0) {
+                memcpy(g_dqbuf, slot_part, (size_t)count * sizeof(uint32_t));
+                memcpy((uint8_t*)g_dqbuf + 64, version_part, (size_t)count * sizeof(uint64_t));
+                memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
                 uint8_t rsp[192];
-                if (dq_call(5u, 2u, 2u, 0u, 0u, (uint32_t)need2, rsp) == 0) {
-                    memcpy(y, buf + yg_off, (size_t)count * (size_t)embd * sizeof(float));
-                    memcpy(sh_y, buf + ys_off, (size_t)shared_rows * sizeof(float));
+                if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u, (uint32_t)need, rsp) == 0) {
+                    memcpy(out_part, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
                     rc = 0;
+                }
+            } else if (shared_handle >= 0 && dq_init() == 0) {
+                // One opbatch (op 5) executes the routed experts and the shared
+                // expert down projection back to back in a single dspqueue roundtrip.
+                uint64_t slots_off = 256u, vers_off = 320u, xg_off = 512u;
+                uint64_t xs_off = (xg_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t yg_off = (xs_off + (uint64_t)shared_cols * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t ys_off = (yg_off + (uint64_t)count * (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t need2 = ys_off + (uint64_t)shared_rows * 4u;
+                if (need2 <= HEX_DQ_BYTES) {
+                    uint8_t* buf = (uint8_t*)g_dqbuf;
+                    memset(buf, 0, 512);
+                    uint32_t nops = 2u;
+                    uint32_t d0[10] = { 2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
+                        (uint32_t)xg_off, (uint32_t)yg_off, (uint32_t)slots_off, (uint32_t)vers_off, 0u };
+                    uint32_t d1[10] = { 3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols, (uint32_t)shared_rows,
+                        (uint32_t)sde->kind, (uint32_t)xs_off, (uint32_t)ys_off, 0u, 0u, 0u };
+                    memcpy(buf, &nops, 4);
+                    memcpy(buf + 32u, d0, 40u);
+                    memcpy(buf + 96u, d1, 40u);
+                    memcpy(buf + slots_off, slot_part, (size_t)count * sizeof(uint32_t));
+                    memcpy(buf + vers_off, version_part, (size_t)count * sizeof(uint64_t));
+                    memcpy(buf + xg_off, x, (size_t)embd * sizeof(float));
+                    memcpy(buf + xs_off, sh_x, (size_t)shared_cols * sizeof(float));
+                    uint8_t rsp[192];
+                    if (dq_call(5u, 2u, 2u, 0u, 0u, (uint32_t)need2, rsp) == 0) {
+                        memcpy(out_part, buf + yg_off, (size_t)count * (size_t)embd * sizeof(float));
+                        memcpy(sh_y, buf + ys_off, (size_t)shared_rows * sizeof(float));
+                        rc = 0;
+                    }
                 }
             }
         }
-    }
 #endif
-    if (rc != 0 && shared_handle < 0) rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
+        if (rc != 0 && shared_handle < 0)
+            rc=hexora_npu_routed_group(g_h,slot_part,count,version_part,count,x,embd,out_part,embd*count,embd,ff);
+        if (rc) break;
+    }
+    count=total;
+    if (fexp_profile && width<total)
+        fprintf(stderr,"HX_FRAGMENT layer=%d width=%d parts=%d rc=%d\n",layer,width,(total+width-1)/width,rc);
     pthread_mutex_lock(&hx_bank_mu); locked=1;
     if (rc == 0) {
         ++hx_groups;
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
+        // Gouverneur conjoint UFS/DDR/DSP: adapte la profondeur de prefetch
+        // selon le gaspillage (experts charges jamais utilises) et les
+        // attentes de requetes necessaires, avec hysteresis par token.
+        if (hx_pf_governor && hx_async && layer==layers-1) {
+            ++hx_pf_gov_tokens;
+            if ((hx_pf_gov_tokens & 1u) == 0u && hx_pf_depth > 0) {
+                uint64_t pb = hx_pred_prefetch_bytes;
+                double waste = pb ? (double)hx_pred_wasted_bytes / (double)pb : 0.0;
+                if (waste > 0.25 || hx_pred_evicted_unused > 0) {
+                    if (hx_pf_depth > 1) --hx_pf_depth;
+                } else if (hx_pred_late > 0 && hx_pf_depth < 8) {
+                    ++hx_pf_depth;
+                } else if (waste < 0.05 && hx_pred_unused_loaded == 0 &&
+                           hx_pred_matched > 0 && hx_pf_depth < 8) {
+                    ++hx_pf_depth;
+                }
+            }
+        }
     }
     if (fexp_profile && layer==layers-1)
         fprintf(stderr,"HEXORA_BANK_MISS map_ms=%llu read_ms=%llu flush_ms=%llu misses=%llu\n",
@@ -714,6 +816,10 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             (unsigned long long)hx_pred_prefetched,(unsigned long long)hx_pred_prefetch_bytes,
             (unsigned long long)hx_pred_unused_loaded,(unsigned long long)hx_pred_evicted_unused,
             (unsigned long long)hx_pred_dup_skipped,(unsigned long long)(hx_pred_late_wait_ns/1000ull));
+    if (fexp_profile && layer==layers-1)
+        fprintf(stderr,"HEXORA_GOV depth=%d priority_hits=%llu needed_waits=%llu governor=%d\n",
+            hx_pf_depth,(unsigned long long)hx_pf_priority_hits,
+            (unsigned long long)hx_pf_needed_waits,hx_pf_governor);
 done:
     if (locked) {
         if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;
