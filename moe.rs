@@ -39,8 +39,16 @@ pub fn moe_block(
     // 2. routed experts (weighted sum)
     let mut out = vec![0.0f32; e];
     let npu_ready = crate::npu::available();
-    for &(ex, wt) in &routes {
-        let y = if npu_ready {
+    let grouped = if npu_ready && crate::npu::group_requested() {
+        let ids:Vec<u32>=routes.iter().map(|r| r.0 as u32).collect();
+        let layers=ws.gguf.str("general.architecture")
+            .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
+        crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff)
+    } else {None};
+    for (rank,&(ex, wt)) in routes.iter().enumerate() {
+        let y = if let Some(batch)=&grouped {
+            batch[rank*e..(rank+1)*e].to_vec()
+        } else if npu_ready {
             let stride = experts.expert_stride();
             let path = experts.path_str();
             let off = (ex * stride) as u64;

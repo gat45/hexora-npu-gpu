@@ -2,7 +2,7 @@ name: q4-adaptive
 on:
   pull_request:
   push:
-    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision"]
+    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision", "feat/hexora-banks-v81"]
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -24,3 +24,5 @@ jobs:
           cc -O1 -fsanitize=undefined -std=c11 -fno-fast-math tests/q8_prepare_test.c -o /tmp/hx-q8-ub
           /tmp/hx-q8-ub
       - run: python3 tests/fexp_host_mock.py
+      - run: python3 tests/bank_test.py
+      - run: cc -O2 -Wall -Wextra -Werror -fsanitize=undefined tests/group_host.c -lm -o /tmp/bank_test && /tmp/bank_test

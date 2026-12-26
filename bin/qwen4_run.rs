@@ -50,6 +50,11 @@ fn report_npu(require: bool) {
     let (calls, fails, fallbacks) = moteur::npu::stats();
     let (regs, dense, dense_fails) = moteur::npu::dense_stats();
     println!("QWEN4_NPU calls={calls} fails={fails} fallbacks={fallbacks} dense_regs={regs} dense_calls={dense} dense_fails={dense_fails}");
+    let (groups,errors)=moteur::npu::group_stats();
+    println!("QWEN4_BANK groups={groups} errors={errors}");
+    if require && moteur::npu::group_requested() && (groups==0 || errors!=0) {
+        eprintln!("Requested bank execution incomplete"); std::process::exit(1);
+    }
     if require && (calls == 0 || fails != 0 || fallbacks != 0 ||
         (moteur::npu::dense_requested() && (dense == 0 || dense_fails != 0))) {
         eprintln!("QWEN4_NPU_REQUIRED: unavailable, failed or CPU fallback; benchmark rejected");

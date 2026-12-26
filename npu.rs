@@ -8,6 +8,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+static GROUP_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub fn group_stats() -> (u64,u64) {
+    (GROUPS.load(Ordering::Relaxed),GROUP_ERRORS.load(Ordering::Relaxed))
+}
+pub fn group_requested() -> bool {
+    std::env::var("HEXORA_BANK_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)>0
+}
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAILS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -57,7 +65,8 @@ mod imp {
     type DenseMvFn = unsafe extern "C" fn(c_int, *const f32, *mut f32) -> c_int;
     type ExpFileFn = unsafe extern "C" fn(*const c_char, i64, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
 
-    struct Client { ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
+    type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
+    struct Client { group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -94,8 +103,24 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { ffn, close, dense_reg, dense_mv, exp_file })
+            Some(Client { group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
         }).as_ref()
+    }
+
+    pub fn group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
+        let f=init()?.group?;
+        let path=CString::new(path).ok()?;
+        let len=ids.len().checked_mul(x.len())?;
+        if ids.is_empty() || ids.len()>8 || layer>=layers || x.is_empty() ||
+            [len, layers, stride, ff].iter().any(|&v| v>i32::MAX as usize) {return None;}
+        let mut y=vec![0.0f32;len];
+        let _guard=LOCK.lock().ok()?;
+        let rc=unsafe {f(path.as_ptr(),layer as i32,layers as i32,ids.as_ptr(),ids.len() as i32,
+            stride as i32,x.as_ptr(),x.len() as i32,ff as i32,y.as_mut_ptr())};
+        if rc!=0 || !y.iter().all(|v| v.is_finite()) {return None;}
+        GROUPS.fetch_add(1,Ordering::Relaxed);
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        Some(y)
     }
 
     pub fn available() -> bool {
@@ -191,6 +216,7 @@ mod imp {
 #[cfg(not(target_os = "android"))]
 mod imp {
     pub fn available() -> bool { false }
+    pub fn group(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize)->Option<Vec<f32>> {None}
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -208,3 +234,9 @@ mod imp {
 }
 
 pub use imp::{available, shutdown, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
+
+pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
+    let v=imp::group(path,layer,layers,ids,stride,x,ff);
+    if v.is_none() { GROUP_ERRORS.fetch_add(1,Ordering::Relaxed); }
+    v
+}
