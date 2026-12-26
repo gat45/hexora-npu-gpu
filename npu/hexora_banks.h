@@ -171,20 +171,62 @@ static int hx_plan(int bytes, int count) {
     return 1;
 }
 
+// Expert slabs: one rpcmem buffer + one host/DSP mapping for
+// HX_SLAB_EXPERTS expert slots. FastRPC/DSP mapping count is bounded
+// (observed ~1280 mappings before fastrpc_mmap fails), so one mapping per
+// expert capped the bank near 750 slots on top of 525 dense mappings.
+// Slabs keep the mapping count small (~width/16 + dense maps) and mirror
+// MobiInfer's slab/chunk model.
+#define HX_SLAB_EXPERTS 16
+#define HX_SLAB_TAG 0x80000000u
+#define HX_MAX_SLABS ((HEX_FEXP_POOL + HX_SLAB_EXPERTS - 1) / HX_SLAB_EXPERTS)
+typedef struct {
+    void* base;
+    int fd;
+    uint64_t size;
+    uint32_t dsp_slot;
+    int used;
+} HxSlab;
+static HxSlab g_slabs[HX_MAX_SLABS];
+static void hx_release_slabs(void) {
+    for (int i=0;i<HX_MAX_SLABS;i++) {
+        HxSlab* s=&g_slabs[i];
+        if (!s->used) continue;
+        (void)hexora_npu_dense_unmap(g_h,s->dsp_slot,s->size);
+        (void)fastrpc_munmap(g_domain,s->fd,s->base,s->size);
+        rpcmem_free(s->base);
+        memset(s,0,sizeof(*s));
+    }
+}
 static int hx_map_entry(FEnt* e,int bytes) {
     if (!fexp_retire(e)) return 0;
-    size_t size=((size_t)bytes+8191u)&~(size_t)4095;
-    void* ptr=rpcmem_alloc2(HEX_RPCMEM_HEAP,HEX_RPCMEM_FLAGS,size);
-    if (!ptr) return 0;
-    int fd=rpcmem_to_fd(ptr);
-    if (fd<0 || fastrpc_mmap(g_domain,fd,ptr,0,size,FASTRPC_MAP_FD_DELAYED)) {
-        rpcmem_free(ptr); return 0;
+    size_t stride=((size_t)bytes+8191u)&~(size_t)4095;
+    int idx=(int)(e-g_fexp);
+    int slab_i=idx/HX_SLAB_EXPERTS;
+    int sub=idx%HX_SLAB_EXPERTS;
+    if (slab_i>=HX_MAX_SLABS) return 0;
+    HxSlab* sl=&g_slabs[slab_i];
+    if (!sl->used) {
+        size_t total=stride*(size_t)HX_SLAB_EXPERTS;
+        void* ptr=rpcmem_alloc2(HEX_RPCMEM_HEAP,HEX_RPCMEM_FLAGS,total);
+        if (!ptr) return 0;
+        int fd=rpcmem_to_fd(ptr);
+        if (fd<0 || fastrpc_mmap(g_domain,fd,ptr,0,total,FASTRPC_MAP_FD_DELAYED)) {
+            rpcmem_free(ptr); return 0;
+        }
+        uint32_t slot;
+        if (hexora_npu_dense_map_nc(g_h,fd,total,&slot)) {
+            (void)fastrpc_munmap(g_domain,fd,ptr,total); rpcmem_free(ptr); return 0;
+        }
+        sl->base=ptr; sl->fd=fd; sl->size=total; sl->dsp_slot=slot; sl->used=1;
     }
-    uint32_t slot;
-    if (hexora_npu_dense_map_nc(g_h,fd,size,&slot)) {
-        fastrpc_munmap(g_domain,fd,ptr,size); rpcmem_free(ptr); return 0;
-    }
-    e->fd=fd; e->base=ptr; e->size=size; e->used=1; e->dsp_slot=slot;
+    e->fd=sl->fd;
+    e->base=(uint8_t*)sl->base+(size_t)sub*stride;
+    e->size=stride;
+    e->dsp_slot=sl->dsp_slot;
+    e->dsp_handle=HX_SLAB_TAG|((uint32_t)sub<<16)|(sl->dsp_slot&0xffffu);
+    e->slab=slab_i+1;
+    e->used=1;
     return 1;
 }
 
@@ -330,7 +372,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             hx_version[i]=++hx_serial; e->valid=1;
         }
         g_fexp[i].stamp=++g_fexp_clock;
-        slots[r]=g_fexp[i].dsp_slot; versions[r]=hx_version[i];
+        slots[r]=g_fexp[i].dsp_handle; versions[r]=hx_version[i];
     }
     if (hx_lfu) {
         hx_accesses += (uint32_t)count;

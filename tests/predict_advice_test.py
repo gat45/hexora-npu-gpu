@@ -20,7 +20,12 @@ static int hexora_npu_routed_group(int h,const uint32_t* slots,int n,const uint6
  (void)versions;
  assert(h && x && vn==n && ny==n*e && e==d && f==32);
  ++rpc_count;
- for(int i=0;i<n;i++) for(int j=0;j<e;j++) y[i*e+j]=mapping[slots[i]][j];
+ for(int i=0;i<n;i++) {
+   uint32_t s=slots[i]; const unsigned char* src;
+   if(s&0x80000000u) src=mapping[s&0xffffu]+(size_t)((s>>16)&0x7fffu)*4096u;
+   else src=mapping[s];
+   for(int j=0;j<e;j++) y[i*e+j]=src[j];
+ }
  return 0;
 }
 """

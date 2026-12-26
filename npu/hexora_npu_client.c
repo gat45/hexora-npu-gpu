@@ -797,7 +797,9 @@ typedef struct {
     void* base;
     int fd;
     uint64_t size;
-    uint32_t dsp_slot;
+    uint32_t dsp_slot;   // dense-map slot (direct entry or slab)
+    uint32_t dsp_handle; // value passed to DSP (slab tag + sub + slab slot)
+    int slab;            // 0 = direct mapping, else slab index + 1
     struct stat identity;
     int valid;
     long long off;
@@ -835,12 +837,19 @@ static void fexp_report(void) {
 }
 #ifdef HX_GROUP_RPC
 static void hx_reset_plan(void);
+static void hx_release_slabs(void);
 #endif
 // A live DSP mapping has one payload for its entire lifetime.
 // On failure quarantine the entry. Never free memory still visible to DSP.
 static int fexp_retire(FEnt* e) {
     e->valid=0;
     if (!e->used) return 1;
+    if (e->slab) {
+        // Slab-backed bank slot: the slab mapping is released once in
+        // hx_release_slabs() after all slots have been retired.
+        memset(e,0,sizeof(*e));
+        return 1;
+    }
     if (e->used==1) {
         if (hexora_npu_dense_unmap(g_h,e->dsp_slot,e->size)!=0) return 0;
         e->used=2; // host mapping only
@@ -863,6 +872,9 @@ static int fexp_release_all(void) {
         FEnt* e=&g_fexp[i];
         if (!fexp_retire(e)) { fprintf(stderr,"HEXORA_FEXP: could not retire slot %d\n",i); ok=0; }
     }
+#ifdef HX_GROUP_RPC
+    hx_release_slabs();
+#endif
     if (ok) { fexp_capacity=-1; fexp_hits=fexp_misses=fexp_bytes=g_fexp_clock=0; }
     return ok;
 }
