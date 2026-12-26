@@ -27,6 +27,11 @@ pub fn moe_block(
     n_used: usize,
     expert_ff: usize,
 ) -> Result<MoeResult, String> {
+    moe_block_at(ws,experts,layer,xn,n_expert,n_used,expert_ff,None)
+}
+
+pub(crate) fn moe_block_at(ws:&WeightStore,experts:&ExpertLayer,layer:usize,xn:&[f32],
+    n_expert:usize,n_used:usize,expert_ff:usize,position:Option<(usize,usize)>) -> Result<MoeResult,String> {
     let e = xn.len();
     if e == 0 { return Err("empty hidden".into()); }
     let p = format!("blk.{layer}");
@@ -41,6 +46,22 @@ pub fn moe_block(
     let npu_ready = crate::npu::available();
     let grouped = if npu_ready && crate::npu::group_requested() {
         let ids:Vec<u32>=routes.iter().map(|r| r.0 as u32).collect();
+        if let Some((pos,depth))=position.filter(|_|crate::npu::flag("HEXORA_ROUTER_AHEAD")) {
+            let start=std::time::Instant::now();
+            let target=layer+1;
+            let name=format!("blk.{target}.ffn_gate_inp.weight");
+            // Only project GGML F32 routers. Never quantize or replace real logits.
+            let raw=if target<depth && n_expert<=256 && ws.tensor_info(&name).map_or(false, |t|
+                t.ty==0 && t.dims.as_slice()==[xn.len() as u64,n_expert as u64]) {
+                ws.matvec(&name,xn).ok()
+            } else {None};
+            let path=std::path::PathBuf::from(experts.path_str()).with_file_name(format!("layer_{target:03}.bin"));
+            let next=raw.as_deref().zip(path.to_str());
+            crate::npu::forecast(layer,depth,pos,&logits,&ids,next,experts.expert_stride());
+            if crate::npu::flag("HEXORA_PROF") {
+                eprintln!("HX_PREDICT pos={pos} layer={layer} us={}",start.elapsed().as_micros());
+            }
+        }
         let layers=ws.gguf.str("general.architecture")
             .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
         crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff)

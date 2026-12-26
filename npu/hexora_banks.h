@@ -15,9 +15,11 @@ typedef struct {
 static HxHistory hx_recent[HX_HISTORY];
 static uint64_t hx_hits_ahead,hx_hints,hx_advice_errors;
 
+static int hx_router;
+#include "hexora_forecast.h"
 // Advice only. Never publish speculative data to a mapped slot.
 static void hx_predict(int layer,int layers,int bytes) {
-    if (!hx_ahead || layers>HX_HISTORY) return;
+    if (!hx_ahead || hx_router || layers>HX_HISTORY) return;
     HxHistory* h=&hx_recent[(layer+1)%layers];
     h->issued=h->matched=0;
     if (h->pause) { --h->pause; return; }
@@ -42,7 +44,7 @@ static void hx_remember(int layer,int layers,int fd,const struct stat* st,
         h->pause=8; h->misses=0;
     }
     h->n=0; h->issued=0;
-    if (keep>=count) return;
+    if (hx_router || keep>=count) return;
     if (!h->fd_plus_one) {
         int copy=fcntl(fd,F_DUPFD_CLOEXEC,0);
         if (copy<0) return;
@@ -58,6 +60,7 @@ static void hx_reset_plan(void) {
         if (hx_recent[i].fd_plus_one) close(hx_recent[i].fd_plus_one-1);
     memset(hx_recent,0,sizeof hx_recent);
     hx_hits_ahead=hx_hints=hx_advice_errors=0;
+    hx_fc_reset(); hx_router=0;
     hx_width=hx_item=0;
     hx_read_bytes=hx_hits=hx_groups=0;
     memset(hx_version,0,sizeof hx_version);
@@ -79,7 +82,9 @@ static int hx_plan(int bytes, int count) {
     hx_item=bytes;
     const char* pf=getenv("HEXORA_BANK_PREFETCH");
     const char* ahead=getenv("HEXORA_BANK_AHEAD");
-    hx_ahead=ahead && !strcmp(ahead,"1");
+    const char* router=getenv("HEXORA_ROUTER_AHEAD");
+    hx_router=router && !strcmp(router,"1");
+    hx_ahead=hx_router || (ahead && !strcmp(ahead,"1"));
     hx_prefetch=pf && !strcmp(pf,"1");
     return 1;
 }
@@ -197,6 +202,10 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
         ++hx_groups;
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
     }
+    if (fexp_profile && hx_router && layer==layers-1)
+        fprintf(stderr,"HX_FORECAST scored=%llu corrected=%llu overlap=%llu guesses=%llu\n",
+            (unsigned long long)hx_scored,(unsigned long long)hx_corrected,
+            (unsigned long long)hx_overlap,(unsigned long long)hx_guesses);
     if (fexp_profile && layer==layers-1)
         fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu\n",
             (unsigned long long)hx_groups,(unsigned long long)hx_hits,

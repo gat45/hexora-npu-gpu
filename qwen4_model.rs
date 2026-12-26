@@ -6,7 +6,7 @@
 
 use crate::attention::{attn_step, AttnState};
 use crate::experts::ExpertLayer;
-use crate::moe::moe_block;
+use crate::moe::moe_block_at;
 use crate::ple::{ple_apply, PleState};
 use crate::descriptor::{Backend, EngineDescriptor};
 use crate::engine::{Engine, EngineError, GenerationConfig, Request, TokenEvent};
@@ -202,7 +202,7 @@ impl Qwen4Model {
             let _tmo = std::time::Instant::now();
             let _ = self.expert_layer(l)?;
             let experts = self.expert_layers[l].as_ref().unwrap();
-            let r = moe_block(&self.ws, experts, l, &mix2, self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff)?;
+            let r = moe_block_at(&self.ws, experts, l, &mix2, self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff, Some((pos,self.cfg.n_layer)))?;
             Self::hc_combine(&mut res, &r.output, &inj2, hc, dm);
             t_moe += _tmo.elapsed();
         }

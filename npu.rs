@@ -78,7 +78,8 @@ mod imp {
 
     type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
     type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
-    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
+    type ForecastFn=unsafe extern "C" fn(i32,i32,u64,*const f32,i32,*const u32,i32,*const f32,*const c_char,i32)->i32;
+    struct Client { forecast: Option<ForecastFn>, batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -115,8 +116,20 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
+            Some(Client { forecast:sym(h,b"hexora_client_forecast\0"), batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
         }).as_ref()
+    }
+
+    pub fn forecast(layer:usize,layers:usize,pos:usize,actual:&[f32],ids:&[u32],
+                    next:Option<(&[f32],&str)>,stride:usize)->Option<i32> {
+        let f=init()?.forecast?;
+        if layers>128 || layer>=layers || actual.len()>256 || ids.len()>8 || stride>i32::MAX as usize {return None;}
+        let path=match next {Some((v,p)) if v.len()==actual.len()=>Some(CString::new(p).ok()?),
+                             Some(_)=>return None, None=>None};
+        let _guard=LOCK.lock().ok()?;
+        Some(unsafe { f(layer as i32,layers as i32,pos as u64,actual.as_ptr(),actual.len() as i32,
+            ids.as_ptr(),ids.len() as i32,next.map_or(std::ptr::null(),|(v,_)|v.as_ptr()),
+            path.as_ref().map_or(std::ptr::null(),|p|p.as_ptr()),stride as i32) })
     }
 
     pub fn batch(handles:&[i32], x:&[f32], total:usize, dma:bool)->Option<Vec<f32>> {
@@ -240,6 +253,7 @@ mod imp {
 #[cfg(not(target_os = "android"))]
 mod imp {
     pub fn available() -> bool { false }
+    pub fn forecast(_:usize,_:usize,_:usize,_:&[f32],_:&[u32],_:Option<(&[f32],&str)>,_:usize)->Option<i32>{None}
     pub fn batch(_: &[i32],_: &[f32],_: usize,_: bool)->Option<Vec<f32>>{None}
     pub fn group(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize)->Option<Vec<f32>> {None}
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
@@ -267,3 +281,17 @@ pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usi
 }
 
 pub use imp::batch;
+
+static FORECASTED:AtomicU64=AtomicU64::new(0);
+static FORECAST_ERRORS:AtomicU64=AtomicU64::new(0);
+pub fn forecast_stats()->(u64,u64) {
+    (FORECASTED.load(Ordering::Relaxed),FORECAST_ERRORS.load(Ordering::Relaxed))
+}
+pub fn forecast(layer:usize,layers:usize,pos:usize,actual:&[f32],ids:&[u32],
+                next:Option<(&[f32],&str)>,stride:usize) {
+    match imp::forecast(layer,layers,pos,actual,ids,next,stride) {
+        Some(1)=>{FORECASTED.fetch_add(1,Ordering::Relaxed);}
+        Some(0) if layer+1==layers=>{}
+        _=>{FORECAST_ERRORS.fetch_add(1,Ordering::Relaxed);}
+    }
+}

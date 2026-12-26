@@ -7,7 +7,7 @@ def check(ok, msg):
     if not ok:
         raise SystemExit("FAIL: "+msg)
 
-def read(path, require, minimum):
+def read(path, require, minimum, forecast=False):
     s=path.read_text()
     def one(pattern):
         found=re.findall("^"+pattern+"$",s,re.M)
@@ -33,6 +33,18 @@ def read(path, require, minimum):
     check(not any((err,fails,fb,df,ge)),"error or fallback")
     check((batch=="true")==bool(b) and d==(b if dma=="true" else 0) and (dma=="false" or b>0),"batch/DMA not executed")
     if require: check(calls and dense and regs,"NPU not exercised")
+    if forecast or "QWEN4_FORECAST " in s:
+        enabled,fc,errors=one(r"QWEN4_FORECAST enabled=(true|false) calls=(\d+) errors=(\d+)")
+        check(int(errors)==0 and (enabled=="true")==bool(int(fc)),"forecast error or unused forecast")
+        if enabled=="true":
+            positions=len(prompt)+len(steps)
+            check(groups>positions and groups%positions==0 and int(fc)==groups-positions,
+                  "incomplete forecast coverage")
+        if forecast: check(enabled=="true","candidate forecast disabled")
+    times=re.findall(r"^HX_PREDICT pos=(\d+) layer=(\d+) us=(\d+)$",s,re.M)
+    if times:
+        check(audit=="true" and len(times)==groups,"incomplete prediction profile")
+        print("forecast total us",sum(int(x[2]) for x in times))
     print(path, "batches",b,"DMA",d,"protected CPU",cpu,"groups",groups)
     phases=re.findall(r"^HX_PHASE pos=(\d+) (.+)$",s,re.M)
     samples={}
@@ -66,10 +78,12 @@ def main():
     p.add_argument("baseline",type=Path);p.add_argument("candidate",type=Path)
     p.add_argument("--min-tokens",type=int,default=64)
     p.add_argument("--require-npu",action="store_true")
+    p.add_argument("--require-forecast",action="store_true")
     for key in ["baseline","candidate"]:p.add_argument("--"+key+"-logits",type=Path)
     a=p.parse_args()
     check(a.min_tokens>=2,"need two tokens")
-    x,y=[read(f,a.require_npu,a.min_tokens) for f in [a.baseline,a.candidate]]
+    x=read(a.baseline,a.require_npu,a.min_tokens)
+    y=read(a.candidate,a.require_npu,a.min_tokens,a.require_forecast)
     check(x[0]==y[0],"prompt, generated IDs, EOS or shape differ")
     if a.baseline_logits or a.candidate_logits:
         check(a.baseline_logits and a.candidate_logits and a.baseline_logits.resolve()!=a.candidate_logits.resolve(),"need distinct paired dumps")
