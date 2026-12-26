@@ -1,0 +1,13 @@
+reverse/
+prePR4_backup/
+prePR6_backup/
+target/
+npu/cmake-build/
+npu/disasm.sh
+tools/frida_lab/
+tools/hexora_reverse_mcp/
+tools/mobiinfer_lab/
+tests/reverse_mcp_test.py
+**/.venv/
+**/__pycache__/
+*.pyc
