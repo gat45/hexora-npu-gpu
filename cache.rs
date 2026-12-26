@@ -88,8 +88,8 @@ impl ExpertCache {
         best.map(|(i, _)| i)
     }
 
-    fn insert(&mut self, layer: u32, expert: u32, prefetched: bool) {
-        if self.capacity == 0 { return; }
+    fn insert(&mut self, layer: u32, expert: u32, prefetched: bool) -> bool {
+        if self.capacity == 0 { return false; }
         let pos = if let Some(p) = self.free.pop_back() {
             p
         } else if let Some(p) = self.victim() {
@@ -102,18 +102,20 @@ impl ExpertCache {
             }
             p
         } else {
-            return;
+            // no capacity and every slot pinned: do not claim success
+            return false;
         };
         self.tick += 1;
         let slot = Slot { expert, layer, freq: 1, last_tick: self.tick, pinned: false, prefetched };
         self.slots[pos] = Some(slot);
         self.index.insert(Self::key(layer, expert), pos);
+        true
     }
 
-    /// Queue a prefetched slot if not already resident.
+    /// Queue a prefetched slot if not already resident and a slot could be reserved.
     pub fn prefetch(&mut self, layer: u32, expert: u32) -> bool {
         if self.contains(layer, expert) { return false; }
-        self.insert(layer, expert, true);
+        if !self.insert(layer, expert, true) { return false; }
         self.counters.prefetch_queued += 1;
         true
     }
@@ -215,6 +217,18 @@ mod tests {
         assert!(c.contains(0, 1));
         assert!(!c.contains(0, 2));
         assert_eq!(c.counters.prefetch_wasted, 1);
+    }
+    #[test]
+    fn zero_capacity_and_all_pinned_refuse_prefetch_without_counting() {
+        let mut c = ExpertCache::new(0);
+        assert!(!c.prefetch(0, 1));
+        assert_eq!(c.counters.prefetch_queued, 0);
+        let mut c2 = ExpertCache::new(1);
+        assert!(!c2.access(0, 1));
+        c2.pin(0, 1, true);
+        assert!(!c2.prefetch(0, 2));
+        assert_eq!(c2.counters.prefetch_queued, 0);
+        assert_eq!(c2.counters.prefetch_wasted, 0);
     }
     #[test]
     fn transitions_predict_next_layer_and_pressure_blocks() {

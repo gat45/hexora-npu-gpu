@@ -254,62 +254,93 @@ pub fn row_dot(ty: u32, bytes: &[u8], x: &[f32]) -> Result<f32, String> {
         }
         Ok(acc)
     } else if ty == GGML_TYPE_Q4_K && n % 256 == 0 {
-        let mut acc = 0.0f64;
+        // f32 accumulation per sub-block: raw integer nibble dot and plain sum
+        // are computed in f32, the scale/min are applied once per 32 elements.
+        let mut acc = 0.0f32;
         for b in 0..n / 256 {
             let base = b * 144;
-            let d = load_f16(bytes, base) as f64;
-            let dmin = load_f16(bytes, base + 2) as f64;
+            let d = load_f16(bytes, base);
+            let dmin = load_f16(bytes, base + 2);
             let scales = &bytes[base + 4..base + 16];
             let qs = &bytes[base + 16..base + 144];
-            for j in 0..4usize {
-                let sm = |jj: usize| -> (f64, f64) {
-                    let (sc, m) = if jj < 4 { ((scales[jj] & 63) as f64, (scales[jj + 4] & 63) as f64) }
-                    else { (((scales[jj + 4] & 0x0f) | ((scales[jj - 4] >> 6) << 4)) as f64, ((scales[jj + 4] >> 4) | ((scales[jj] >> 6) << 4)) as f64) };
-                    (d * sc, dmin * m)
+            let mut sc = [0.0f32; 8];
+            let mut mn = [0.0f32; 8];
+            for j in 0..8usize {
+                let (s, m) = if j < 4 {
+                    ((scales[j] & 63) as u32, (scales[j + 4] & 63) as u32)
+                } else {
+                    (
+                        (scales[j + 4] & 0x0f) as u32 | (((scales[j - 4] >> 6) as u32) << 4),
+                        ((scales[j + 4] >> 4) as u32) | (((scales[j] >> 6) as u32) << 4),
+                    )
                 };
-                let (s1, m1) = sm(2 * j);
-                let (s2, m2) = sm(2 * j + 1);
+                sc[j] = d * s as f32;
+                mn[j] = dmin * m as f32;
+            }
+            let xb = &x[b * 256..b * 256 + 256];
+            for j in 0..4usize {
                 let q = &qs[j * 32..j * 32 + 32];
-                let xb = &x[b * 256 + j * 64..b * 256 + j * 64 + 64];
+                let xlo = &xb[j * 64..j * 64 + 32];
+                let xhi = &xb[j * 64 + 32..j * 64 + 64];
+                let mut s_lo = 0.0f32;
+                let mut s_hi = 0.0f32;
+                let mut sx_lo = 0.0f32;
+                let mut sx_hi = 0.0f32;
                 for l in 0..32usize {
-                    let w1 = s1 * ((q[l] & 0x0f) as f64) - m1;
-                    let w2 = s2 * ((q[l] >> 4) as f64) - m2;
-                    acc += w1 * xb[l] as f64 + w2 * xb[l + 32] as f64;
+                    let qv = q[l];
+                    let a = xlo[l];
+                    let c = xhi[l];
+                    s_lo += (qv & 0x0f) as f32 * a;
+                    s_hi += (qv >> 4) as f32 * c;
+                    sx_lo += a;
+                    sx_hi += c;
                 }
+                let s1 = sc[2 * j];
+                let s2 = sc[2 * j + 1];
+                let m1 = mn[2 * j];
+                let m2 = mn[2 * j + 1];
+                acc += s1 * s_lo - m1 * sx_lo + s2 * s_hi - m2 * sx_hi;
             }
         }
-        Ok(acc as f32)
+        Ok(acc)
     } else if ty == GGML_TYPE_Q6_K && n % 256 == 0 {
-        let mut acc = 0.0f64;
+        let mut acc = 0.0f32;
         for b in 0..n / 256 {
             let base = b * 210;
             let ql = &bytes[base..base + 128];
             let qh = &bytes[base + 128..base + 192];
             let sc = &bytes[base + 192..base + 208];
-            let d = load_f16(bytes, base + 208) as f64;
+            let d = load_f16(bytes, base + 208);
+            let mut scf = [0.0f32; 16];
+            for i in 0..16usize { scf[i] = d * (sc[i] as i8) as f32; }
             for half in 0..2usize {
                 let xb = &x[b * 256 + half * 128..b * 256 + half * 128 + 128];
                 let ql_h = &ql[half * 64..half * 64 + 64];
                 let qh_h = &qh[half * 32..half * 32 + 32];
-                let sc_h = &sc[half * 8..half * 8 + 8];
+                let mut s1 = [0.0f32; 2];
+                let mut s2 = [0.0f32; 2];
+                let mut s3 = [0.0f32; 2];
+                let mut s4 = [0.0f32; 2];
                 for l in 0..32usize {
-                    let is = l / 16;
-                    let q1 = ((ql_h[l] & 0x0f) | (((qh_h[l] >> 0) & 3) << 4)) as i32 - 32;
-                    let q2 = ((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 3) << 4)) as i32 - 32;
-                    let q3 = ((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i32 - 32;
-                    let q4 = ((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i32 - 32;
-                    let s1 = d * sc_h[is] as i8 as f64;
-                    let s2 = d * sc_h[is + 2] as i8 as f64;
-                    let s3 = d * sc_h[is + 4] as i8 as f64;
-                    let s4 = d * sc_h[is + 6] as i8 as f64;
-                    acc += s1 * q1 as f64 * xb[l] as f64
-                         + s2 * q2 as f64 * xb[l + 32] as f64
-                         + s3 * q3 as f64 * xb[l + 64] as f64
-                         + s4 * q4 as f64 * xb[l + 96] as f64;
+                    let qhb = qh_h[l];
+                    let q1 = ((ql_h[l] & 0x0f) | ((qhb & 3) << 4)) as i32 - 32;
+                    let q2 = ((ql_h[l + 32] & 0x0f) | (((qhb >> 2) & 3) << 4)) as i32 - 32;
+                    let q3 = ((ql_h[l] >> 4) | (((qhb >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 = ((ql_h[l + 32] >> 4) | (((qhb >> 6) & 3) << 4)) as i32 - 32;
+                    let is = l >> 4;
+                    s1[is] += q1 as f32 * xb[l];
+                    s2[is] += q2 as f32 * xb[l + 32];
+                    s3[is] += q3 as f32 * xb[l + 64];
+                    s4[is] += q4 as f32 * xb[l + 96];
+                }
+                for is in 0..2usize {
+                    let bi = half * 8 + is;
+                    acc += scf[bi] * s1[is] + scf[bi + 2] * s2[is]
+                         + scf[bi + 4] * s3[is] + scf[bi + 6] * s4[is];
                 }
             }
         }
-        Ok(acc as f32)
+        Ok(acc)
     } else {
         let v = dequantize(ty, bytes, n)?;
         Ok(v.iter().zip(x).map(|(a, b)| a * b).sum())
@@ -354,6 +385,32 @@ mod tests {
         for i in 192..208 { b6[i] = 2; }
         let v6 = dequantize(GGML_TYPE_Q6_K, &b6, 256).unwrap();
         assert!(v6.iter().all(|&x| (x + 64.0).abs() < 1e-3), "got {} first={}", v6.len(), v6[0]);
+    }
+
+    #[test]
+    fn q4k_q6k_row_dot_matches_dequant_oracle() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut rnd = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
+        let x: Vec<f32> = (0..512).map(|i| ((rnd() % 2001) as f32 - 1000.0) * 1e-3 + (i % 7) as f32 * 1e-4).collect();
+        for &(ty, bsize) in &[(GGML_TYPE_Q4_K, 144usize), (GGML_TYPE_Q6_K, 210usize)] {
+            let mut bytes = vec![0u8; bsize * 2];
+            for b in 0..2usize {
+                let blk = &mut bytes[b * bsize..(b + 1) * bsize];
+                for v in blk.iter_mut() { *v = (rnd() & 0x7f) as u8; }
+                if ty == GGML_TYPE_Q4_K {
+                    blk[0] = 0x00; blk[1] = 0x2c; // d = 0.0625
+                    blk[2] = 0x00; blk[3] = 0x2c; // dmin = 0.0625
+                    for i in 4..16 { blk[i] = (rnd() & 0x7f) as u8; }
+                } else {
+                    blk[208] = 0x00; blk[209] = 0x2c; // d = 0.0625
+                }
+            }
+            let v = dequantize(ty, &bytes, 512).unwrap();
+            let oracle: f64 = v.iter().zip(&x).map(|(&w, &q)| w as f64 * q as f64).sum();
+            let got = row_dot(ty, &bytes, &x).unwrap() as f64;
+            let tol = 1e-3 * oracle.abs().max(1.0);
+            assert!((got - oracle).abs() <= tol, "ty={ty} got={got} oracle={oracle} diff={}", (got - oracle).abs());
+        }
     }
 
     #[test]

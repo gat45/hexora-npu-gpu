@@ -37,8 +37,29 @@ pub fn moe_block(
 
     // 2. routed experts (weighted sum)
     let mut out = vec![0.0f32; e];
+    let npu_ready = crate::npu::available();
     for &(ex, wt) in &routes {
-        let y = experts.ffn(ex, xn)?;
+        let y = if npu_ready {
+            let stride = experts.expert_stride();
+            let path = experts.path_str();
+            let off = (ex * stride) as u64;
+            match crate::npu::tiled_ffn_file(&path, off, stride, xn, e, expert_ff) {
+                Ok(y) => y,
+                Err(_msg) => match experts.expert_bytes(ex) {
+                    Some(w) => match crate::npu::tiled_ffn(w, xn, e, expert_ff) {
+                        Ok(y) => y,
+                        Err(msg) => {
+                            eprintln!("HEXORA_NPU: expert {ex} echec ({msg}) -> CPU");
+                            crate::npu::note_fallback();
+                            experts.ffn(ex, xn)?
+                        }
+                    },
+                    None => { crate::npu::note_fallback(); experts.ffn(ex, xn)? }
+                },
+            }
+        } else {
+            experts.ffn(ex, xn)?
+        };
         if y.len() != e { return Err(format!("expert {ex}: output {} != {e}", y.len())); }
         for i in 0..e { out[i] += wt * y[i]; }
     }
@@ -51,11 +72,13 @@ pub fn moe_block(
     let shared_gate = sigmoid(dot as f32);
     let gate = ws.matvec(&format!("{p}.ffn_gate_shexp.weight"), xn)?;
     let up = ws.matvec(&format!("{p}.ffn_up_shexp.weight"), xn)?;
-    if gate.len() != expert_ff || up.len() != expert_ff {
-        return Err(format!("shared expert shape {} / {} != {expert_ff}", gate.len(), up.len()));
+    // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
+    let shared_ff = gate.len();
+    if shared_ff == 0 || up.len() != shared_ff {
+        return Err(format!("shared expert shape {} / {} mismatch", gate.len(), up.len()));
     }
-    let mut act = vec![0.0f32; expert_ff];
-    for i in 0..expert_ff { act[i] = silu(gate[i]) * up[i]; }
+    let mut act = vec![0.0f32; shared_ff];
+    for i in 0..shared_ff { act[i] = silu(gate[i]) * up[i]; }
     let sh = ws.matvec(&format!("{p}.ffn_down_shexp.weight"), &act)?;
     if sh.len() != e { return Err(format!("shared down {} != {e}", sh.len())); }
     for i in 0..e { out[i] += shared_gate * sh[i]; }
