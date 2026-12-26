@@ -34,8 +34,10 @@ static void hx_start(HxTransfer* t,uint8_t* dst,const uint8_t* src,unsigned size
 static int hx_wait(HxTransfer* t) {
     unsigned status;
     __asm__ volatile("%0 = dmwait\n\tsyncht":"=r"(status)::"memory");
-    (void)status;
-    return (t->desc[1]>>31)!=0;
+    // dmwait returns 0 on completed transfer; descriptor done bit must also
+    // be set. Any other status is a DMA error and must fail the batch.
+    if (status != 0) return 0;
+    return (t->desc[1] >> 31) != 0;
 }
 #endif
 #define HX_HALF_BYTES (1024u*1024u)

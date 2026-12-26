@@ -100,12 +100,26 @@ fn main() {
     ];
     assert_eq!(schedule(&ops), vec![vec![1, 2], vec![3], vec![4]]);
     let batches = group_batches(&ops, 150, 8);
-    assert_eq!(batches.len(), 4);
+    assert_eq!(batches.len(), 3);
     assert_eq!(batches[0].ops, vec![1]);
     assert_eq!(batches[1].ops, vec![2]);
+    assert_eq!(batches[2].ops, vec![4]);
     let mut gc = GraphCache::default();
-    assert_eq!(gc.get_or_compile(&ops, 150, 8).len(), 4);
-    assert_eq!(gc.get_or_compile(&ops, 150, 8).len(), 4);
+    assert_eq!(gc.get_or_compile(&ops, 150, 8).len(), 3);
+    assert_eq!(gc.get_or_compile(&ops, 150, 8).len(), 3);
+    // Budget change must invalidate: wider budget batches the two matmuls.
+    assert_eq!(gc.get_or_compile(&ops, 250, 8)[0].ops, vec![1, 2]);
+    assert_eq!(gc.get_or_compile(&ops, 150, 8)[0].ops, vec![1]);
+    // max_ops change and op kind / output-bytes changes must also miss cache.
+    assert_ne!(gc.get_or_compile(&ops, 250, 1)[0].ops, vec![1, 2]);
+    let mut changed = ops.clone();
+    changed[0].kind = OpKind::MatMulId;
+    assert_ne!(GraphCache::signature(&changed), GraphCache::signature(&ops));
+    let mut bytes_changed = ops.clone();
+    bytes_changed[0].output_bytes = 101;
+    assert_ne!(GraphCache::signature(&bytes_changed), GraphCache::signature(&ops));
+    let plan = gc.get_or_compile(&changed, 150, 8);
+    assert_eq!(plan.len(), group_batches(&changed, 150, 8).len());
     checks += 1;
 
     // 7. Control plane without backend reports BackendNotAttached cleanly.

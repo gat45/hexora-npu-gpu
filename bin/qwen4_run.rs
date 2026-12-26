@@ -76,6 +76,7 @@ fn report_npu(require: bool) {
 }
 
 fn main() {
+    moteur::npu::reset_stats();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: {} <model.gguf> <experts-dir> [--token id --steps N | --prompt text [--chat] [--max-new N] [--temperature T] [--top-p P]]", args[0]);
@@ -100,6 +101,12 @@ fn main() {
             "--token" if i + 1 < args.len() => { token = args[i + 1].parse().unwrap_or(token); i += 2; }
             "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap_or(1); i += 2; }
             "--prompt" if i + 1 < args.len() => { prompt = Some(args[i + 1].clone()); i += 2; }
+            "--prompt-file" if i + 1 < args.len() => {
+                let text = std::fs::read_to_string(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("cannot read prompt file {}: {e}", args[i + 1]); std::process::exit(1);
+                });
+                prompt = Some(text); i += 2;
+            }
             "--ctx" if i + 1 < args.len() => { ctx = args[i+1].parse().expect("invalid --ctx"); i += 2; }
             "--logits-dir" if i + 1 < args.len() => { logits_dir = Some(args[i+1].clone().into()); i += 2; }
             "--require-npu" => { require_npu = true; i += 1; }

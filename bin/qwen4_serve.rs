@@ -1,4 +1,4 @@
-//! Minimal OpenAI-compatible local HTTP server for the full qwen4exp engine.
+﻿//! Minimal OpenAI-compatible local HTTP server for the full qwen4exp engine.
 //! Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions.
 //! usage: qwen4_serve <model.gguf> <experts-dir> [port]
 
@@ -6,7 +6,12 @@ use moteur::qwen4_model::Qwen4Model;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -184,6 +189,243 @@ fn send(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: String, ctx: usize) {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut header_end = None;
+    let mut content_len: Option<usize> = None;
+    let mut complete = false;
+    let hard_limit = MAX_HEADER_BYTES.saturating_add(MAX_BODY_BYTES);
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > hard_limit {
+                    send(&mut stream, "413 Payload Too Large", "{\"error\":{\"message\":\"request too large\"}}");
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let he = p + 4;
+                        if he > MAX_HEADER_BYTES {
+                            send(&mut stream, "431 Request Header Fields Too Large", "{\"error\":{\"message\":\"headers too large\"}}");
+                            return;
+                        }
+                        header_end = Some(he);
+                        let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                        let mut cl = 0usize;
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                cl = match v.trim().parse::<usize>() {
+                                    Ok(x) => x,
+                                    Err(_) => { send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"invalid content-length\"}}"); return; }
+                                };
+                            }
+                        }
+                        if cl > MAX_BODY_BYTES {
+                            send(&mut stream, "413 Payload Too Large", "{\"error\":{\"message\":\"body too large\"}}");
+                            return;
+                        }
+                        content_len = Some(cl);
+                    } else if buf.len() > MAX_HEADER_BYTES {
+                        send(&mut stream, "431 Request Header Fields Too Large", "{\"error\":{\"message\":\"headers too large\"}}");
+                        return;
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len) {
+                    let need = match he.checked_add(cl) {
+                        Some(v) if v <= hard_limit => v,
+                        _ => { send(&mut stream, "413 Payload Too Large", "{\"error\":{\"message\":\"request too large\"}}"); return; }
+                    };
+                    if buf.len() >= need { complete = true; break; }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(he) = header_end else {
+        if !buf.is_empty() {
+            send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"incomplete or invalid request\"}}");
+        }
+        return;
+    };
+    let cl = content_len.unwrap_or(0);
+    let need = match he.checked_add(cl) {
+        Some(v) => v,
+        None => { send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"invalid content-length\"}}"); return; }
+    };
+    if !complete || buf.len() < need {
+        send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"incomplete request\"}}");
+        return;
+    }
+    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+    let first = head.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let body = &buf[he..need];
+    if let Ok(required) = std::env::var("MOTEUR_API_KEY") {
+        if !required.is_empty() {
+            let ok = head.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(name, val)| {
+                let val = val.trim();
+                if name.eq_ignore_ascii_case("x-api-key") { return val == required; }
+                if !name.eq_ignore_ascii_case("authorization") { return false; }
+                val.split_once(' ').is_some_and(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && token.trim() == required)
+            });
+            if !ok {
+                send(&mut stream, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}");
+                return;
+            }
+        }
+    }
+    if method == "GET" && (path == "/health" || path == "/v1/health") {
+        send(&mut stream, "200 OK", "{\"status\":\"ok\",\"engine\":\"hexora\",\"tool_protocol\":\"text\",\"max_tokens\":128}");
+        return;
+    }
+    if method == "GET" && path == "/v1/models" {
+        let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"hexora\"}}]}}", json_escape(&model_id));
+        send(&mut stream, "200 OK", &b);
+        return;
+    }
+    if !(method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
+        send(&mut stream, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"not_found_error\"}}");
+        return;
+    }
+    let msgs = parse_messages(body);
+    let max_tokens = extract_number(body, "max_tokens").unwrap_or(16.0).clamp(1.0, 128.0) as usize;
+    let temperature = extract_number(body, "temperature").unwrap_or(0.0);
+    let top_p = extract_number(body, "top_p").unwrap_or(0.95);
+    let stream_flag = extract_bool(body, "stream").unwrap_or(false);
+    let mut prompt = String::new();
+    if msgs.is_empty() {
+        if let Some(pp) = find_key(body, "prompt", 0) {
+            let mut q = pp + 8;
+            while q < body.len() && body[q] != b':' { q += 1; }
+            q += 1;
+            while q < body.len() && body[q].is_ascii_whitespace() { q += 1; }
+            if let Some((s, _)) = parse_json_string_at(body, q) { prompt = s; }
+        }
+    } else {
+        for (role, content) in &msgs {
+            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+    }
+    let mut model = match shared.lock() {
+        Ok(g) => g,
+        Err(_) => { send(&mut stream, "500 Internal Server Error", "{\"error\":{\"message\":\"model lock poisoned\"}}"); return; }
+    };
+    let ids = match model.tokenizer.try_encode(&prompt, false) {
+        Ok(v) => v,
+        Err(e) => { send(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))); return; }
+    };
+    if ids.is_empty() {
+        send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}");
+        return;
+    }
+    if ids.len() >= ctx {
+        send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds Hexora context\"}}");
+        return;
+    }
+    let max_tokens = max_tokens.min(ctx - ids.len());
+    let prior_stats = moteur::npu::snapshot();
+    model.reset();
+    let t0 = Instant::now();
+    let mut logits = Vec::new();
+    let mut failed = None;
+    for &id in &ids {
+        match model.forward_token(id) {
+            Ok(v) => logits = v,
+            Err(e) => { failed = Some(e); break; }
+        }
+    }
+    if let Some(e) = failed {
+        send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
+        return;
+    }
+    let mut out_ids = Vec::new();
+    let mut seed = 42u64;
+    let mut decode_failed = None;
+    if stream_flag {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(header.as_bytes()).is_err() { return; }
+        let mut sent_len = 0usize;
+        for step in 0..max_tokens {
+            let next = sample(&logits, temperature, top_p, seed);
+            seed = seed.wrapping_add(1);
+            if model.tokenizer.is_eog(next) { break; }
+            out_ids.push(next);
+            let full = model.tokenizer.decode(&out_ids);
+            if full.len() > sent_len && full.is_char_boundary(sent_len) {
+                let delta = &full[sent_len..];
+                sent_len = full.len();
+                let chunk = format!(
+                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(&model_id), json_escape(delta)
+                );
+                if stream.write_all(chunk.as_bytes()).is_err() { return; }
+                let _ = stream.flush();
+            }
+            if step + 1 < max_tokens {
+                match model.forward_token(next) {
+                    Ok(v) => logits = v,
+                    Err(e) => { decode_failed = Some(e); break; }
+                }
+            }
+        }
+        if let Some(e) = decode_failed {
+            let msg = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
+            let _ = stream.write_all(msg.as_bytes());
+            return;
+        }
+        let finish = if out_ids.len() == max_tokens { "length" } else { "stop" };
+        let done = format!(
+            "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n",
+            json_escape(&model_id)
+        );
+        let _ = stream.write_all(done.as_bytes());
+        let _ = stream.flush();
+        println!("CHAT_STREAM_OK prompt_tokens={} out_tokens={} ms={}", ids.len(), out_ids.len(), t0.elapsed().as_millis());
+        return;
+    }
+    for step in 0..max_tokens {
+        let next = sample(&logits, temperature, top_p, seed);
+        seed = seed.wrapping_add(1);
+        if model.tokenizer.is_eog(next) { break; }
+        out_ids.push(next);
+        if step + 1 < max_tokens {
+            match model.forward_token(next) {
+                Ok(v) => logits = v,
+                Err(e) => { decode_failed = Some(e); break; }
+            }
+        }
+    }
+    if let Some(e) = decode_failed {
+        send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
+        return;
+    }
+    let text = model.tokenizer.decode(&out_ids);
+    let ms = t0.elapsed().as_millis();
+    println!("CHAT_OK prompt_tokens={} out_tokens={} ms={ms}", ids.len(), out_ids.len());
+    let delta = moteur::npu::snapshot().delta(&prior_stats);
+    let batches = delta.batches;
+    let dma = delta.dma_batches;
+    let bad = delta.batch_errors;
+    let protected = delta.protected;
+    let finish = if out_ids.len() == max_tokens { "length" } else { "stop" };
+    let groups = delta.groups;
+    let errors = delta.group_errors;
+    let fallbacks = delta.fallbacks;
+    let resp = format!(
+        "{{\"hexora\":{{\"dense_batches\":{batches},\"dma_batches\":{dma},\"dense_errors\":{bad},\"sensitive_cpu\":{protected},\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        json_escape(&model_id), json_escape(&text), ids.len(), out_ids.len(), ids.len() + out_ids.len()
+    );
+    send(&mut stream, "200 OK", &resp);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -193,8 +435,8 @@ fn main() {
     let model_path = Path::new(&args[1]);
     let experts_dir = Path::new(&args[2]);
     let port: u16 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8080);
-    let ctx=std::env::var("HEXORA_CTX").ok().and_then(|s|s.parse::<usize>().ok()).filter(|&n|n>0).unwrap_or(1024);
-    let mut model = match Qwen4Model::new(model_path, experts_dir, ctx) {
+    let ctx = std::env::var("HEXORA_CTX").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1024);
+    let model = match Qwen4Model::new(model_path, experts_dir, ctx) {
         Ok(m) => m,
         Err(e) => { eprintln!("SERVE_OPEN_FAIL {e}"); std::process::exit(1); }
     };
@@ -203,193 +445,13 @@ fn main() {
         Err(e) => { eprintln!("SERVE_BIND_FAIL {e}"); std::process::exit(1); }
     };
     let model_id = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("qwen4").to_string();
+    let shared = Arc::new(Mutex::new(model));
     println!("SERVE_OK port={port} model={model_id}");
     for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue; };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 8192];
-        let mut header_end = None;
-        let mut content_len = 0usize;
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none() {
-                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(p + 4);
-                            let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
-                            for line in head.lines() {
-                                if let Some(v) = line.strip_prefix("content-length:") {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if buf.len() >= he + content_len { break; }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let Some(he) = header_end else { continue; };
-        let head = String::from_utf8_lossy(&buf[..he]).to_string();
-        let first = head.lines().next().unwrap_or("");
-        let mut parts = first.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("");
-        let body = &buf[he..buf.len().min(he + content_len)];
-        if let Ok(required) = std::env::var("MOTEUR_API_KEY") {
-            if !required.is_empty() {
-                let ok = head.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(name,val)| {
-                    let val = val.trim();
-                    if name.eq_ignore_ascii_case("x-api-key") { return val == required; }
-                    if !name.eq_ignore_ascii_case("authorization") { return false; }
-                    val.split_once(' ').is_some_and(|(scheme,token)| scheme.eq_ignore_ascii_case("bearer") && token.trim() == required)
-                });
-                if !ok {
-                    send(&mut stream, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}");
-                    continue;
-                }
-            }
-        }
-        if method == "GET" && (path == "/health" || path == "/v1/health") {
-            send(&mut stream, "200 OK", "{\"status\":\"ok\",\"engine\":\"hexora\",\"tool_protocol\":\"text\",\"max_tokens\":128}");
-        } else if method == "GET" && path == "/v1/models" {
-            let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"hexora\"}}]}}", json_escape(&model_id));
-            send(&mut stream, "200 OK", &b);
-        } else if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
-            let msgs = parse_messages(body);
-            let max_tokens = extract_number(body, "max_tokens").unwrap_or(16.0).clamp(1.0, 128.0) as usize;
-            let temperature = extract_number(body, "temperature").unwrap_or(0.0);
-            let top_p = extract_number(body, "top_p").unwrap_or(0.95);
-            let stream_flag = extract_bool(body, "stream").unwrap_or(false);
-            let mut prompt = String::new();
-            if msgs.is_empty() {
-                // /v1/completions fallback: prompt field
-                if let Some(pp) = find_key(body, "prompt", 0) {
-                    let mut q = pp + 8;
-                    while q < body.len() && body[q] != b':' { q += 1; }
-                    q += 1;
-                    while q < body.len() && body[q].is_ascii_whitespace() { q += 1; }
-                    if let Some((s, _)) = parse_json_string_at(body, q) { prompt = s; }
-                }
-            } else {
-                for (role, content) in &msgs {
-                    prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
-                }
-                prompt.push_str("<|im_start|>assistant\n");
-            }
-            let ids = match model.tokenizer.try_encode(&prompt, false) { Ok(v) => v, Err(e) => { send(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))); continue; } };
-            if ids.is_empty() {
-                send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}");
-                continue;
-            }
-            if ids.len()>=ctx {
-                send(&mut stream,"400 Bad Request",r#"{"error":{"message":"prompt exceeds Hexora context"}}"#);
-                continue;
-            }
-            let max_tokens=max_tokens.min(ctx-ids.len());
-            let start_dense=moteur::npu::batch_stats();
-            let prior=moteur::npu::group_stats();
-            let prior_fallbacks=moteur::npu::stats().2;
-            model.reset();
-            let t0 = Instant::now();
-            let mut logits = Vec::new();
-            let mut failed = None;
-            for &id in &ids {
-                match model.forward_token(id) {
-                    Ok(v) => logits = v,
-                    Err(e) => { failed = Some(e); break; }
-                }
-            }
-            if let Some(e) = failed {
-                send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
-                continue;
-            }
-            let mut out_ids = Vec::new();
-            let mut seed = 42u64;
-            let mut decode_failed = None;
-            if stream_flag {
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(header.as_bytes());
-                let mut sent_len = 0usize;
-                for step in 0..max_tokens {
-                    let next = sample(&logits, temperature, top_p, seed);
-                    seed = seed.wrapping_add(1);
-                    if model.tokenizer.is_eog(next) { break; }
-                    out_ids.push(next);
-                    let full = model.tokenizer.decode(&out_ids);
-                    if full.len() > sent_len && full.is_char_boundary(sent_len) {
-                        let delta = &full[sent_len..];
-                        sent_len = full.len();
-                        let chunk = format!(
-                            "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                            json_escape(&model_id), json_escape(delta)
-                        );
-                        if stream.write_all(chunk.as_bytes()).is_err() { break; }
-                        let _ = stream.flush();
-                    }
-                    if step + 1 < max_tokens {
-                        match model.forward_token(next) {
-                            Ok(v) => logits = v,
-                            Err(e) => { decode_failed = Some(e); break; }
-                        }
-                    }
-                }
-                if let Some(e) = decode_failed {
-                    let msg = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
-                    let _ = stream.write_all(msg.as_bytes());
-                    continue;
-                }
-                let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
-                let done = format!(
-                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n",
-                    json_escape(&model_id)
-                );
-                let _ = stream.write_all(done.as_bytes());
-                let _ = stream.flush();
-                println!("CHAT_STREAM_OK prompt_tokens={} out_tokens={} ms={}", ids.len(), out_ids.len(), t0.elapsed().as_millis());
-                continue;
-            }
-            for step in 0..max_tokens {
-                let next = sample(&logits, temperature, top_p, seed);
-                seed = seed.wrapping_add(1);
-                if model.tokenizer.is_eog(next) { break; }
-                out_ids.push(next);
-                if step + 1 < max_tokens {
-                    match model.forward_token(next) {
-                        Ok(v) => logits = v,
-                        Err(e) => { decode_failed = Some(e); break; }
-                    }
-                }
-            }
-            if let Some(e) = decode_failed {
-                send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
-                continue;
-            }
-            let text = model.tokenizer.decode(&out_ids);
-            let ms = t0.elapsed().as_millis();
-            println!("CHAT_OK prompt_tokens={} out_tokens={} ms={ms}", ids.len(), out_ids.len());
-            let end_dense=moteur::npu::batch_stats();
-            let batches=end_dense.0-start_dense.0;
-            let dma=end_dense.1-start_dense.1;
-            let bad=end_dense.2-start_dense.2;
-            let protected=end_dense.3-start_dense.3;
-            let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
-            let now=moteur::npu::group_stats();
-            let groups=now.0-prior.0;
-            let errors=now.1-prior.1;
-            let fallbacks=moteur::npu::stats().2-prior_fallbacks;
-            let resp = format!(
-                "{{\"hexora\":{{\"dense_batches\":{batches},\"dma_batches\":{dma},\"dense_errors\":{bad},\"sensitive_cpu\":{protected},\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                json_escape(&model_id), json_escape(&text), ids.len(), out_ids.len(), ids.len() + out_ids.len()
-            );
-            send(&mut stream, "200 OK", &resp);
-        } else {
-            send(&mut stream, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"not_found_error\"}}");
-        }
+        let Ok(stream) = conn else { continue; };
+        let shared = Arc::clone(&shared);
+        let id = model_id.clone();
+        std::thread::spawn(move || handle_conn(stream, shared, id, ctx));
     }
 }
+

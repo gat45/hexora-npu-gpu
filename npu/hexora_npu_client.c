@@ -53,13 +53,23 @@ int hexora_client_open(void) {
     return 0;
 }
 
-static void fexp_release_all(void);
-void hexora_client_close(void) {
+static int fexp_release_all(void);
+static int dense_release_all(void);
+int hexora_client_close(void) {
     if (g_h != 0) {
-        fexp_release_all();
+        if (!dense_release_all()) {
+            fprintf(stderr, "HEXORA_DENSE: close postponed; live mapping\n");
+            return -1;
+        }
+        if (!fexp_release_all()) {
+            fprintf(stderr, "HEXORA_EXPERT: close postponed; live mapping\n");
+            return -1;
+        }
         hexora_npu_close(g_h);
         g_h = 0;
+        g_open_rc = -1;
     }
+    return 0;
 }
 
 int hexora_client_is_open(void) { return g_h != 0 ? 1 : 0; }
@@ -68,12 +78,14 @@ int hexora_client_open_rc(void) { return g_open_rc; }
 static void dense_flush_range(void* p, size_t n);
 
 // ---------------------------------------------------------------------------
-// Dense NPU tensor path (hexora-dense): host tiles a GGUF quantized tensor
+// Dense NPU tensor path (hexora-dense): host tiles a GGUF quantized tenso
 // into Hexora tiles inside an rpcmem block, maps it zero-copy into the DSP
 // via dense_map(fd), and runs dense_matvec by slot id.
 // ---------------------------------------------------------------------------
 
-#define HEX_DENSE_MAX 2048
+// Unified DSP mapping budget: 512 slots for dense tensors (0..511) and
+// 511 expert slots + 1 compact staging (512..1023) on the DSP side.
+#define HEX_DENSE_MAX 512
 
 typedef struct {
     void* base;
@@ -230,7 +242,7 @@ static int dense_tile_tensor(uint8_t* dst, int kind, int rows, int cols, const u
 
 int hexora_client_dense_register(int ty, int rows, int cols, const void* src, int len) {
     if (g_h == 0 && hexora_client_open() != 0) return -100;
-    if (!src || rows <= 0 || cols <= 0 || (cols & 31)) return -101;
+    if (!src || len <= 0 || rows <= 0 || cols <= 0 || (cols & 31)) return -101;
     int kind = -1;
     int tile_bytes = 0;
     if (ty == 12) { kind = 0; tile_bytes = 640; }
@@ -238,14 +250,18 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     else if (ty == 14) { kind = 2; tile_bytes = 1152; }
     else return -102;
     if ((kind == 0 || kind == 2) && (cols % 256)) return -103;
+    unsigned block = kind == 1 ? 32u : 256u;
+    unsigned encoded = kind == 1 ? 18u : kind == 0 ? 144u : 210u;
+    uint64_t expected = (uint64_t)(unsigned)rows * (unsigned)(cols / block) * encoded;
+    if (expected != (uint64_t)(unsigned)len) return -110;
     int free_idx = -1;
     for (int i = 0; i < HEX_DENSE_MAX; ++i) { if (!g_dense[i].used) { free_idx = i; break; } }
     if (free_idx < 0) return -104;
     uint32_t nk = (uint32_t)(cols / 32);
-    uint32_t nct = (uint32_t)((rows + 31) / 32);
+    uint32_t nct = ((uint32_t)rows + 31u) / 32u;
     uint64_t bytes = (uint64_t)nct * nk * (uint64_t)tile_bytes;
     uint64_t alloc = (bytes + 128u + 4095u) & ~(uint64_t)4095u;
-    (void)len;
+    if (alloc < bytes || alloc > (uint64_t)SIZE_MAX - 4096u) return -110;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
     if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed\n", (unsigned long long)alloc); return -105; }
     memset(base, 0, (size_t)alloc);
@@ -259,7 +275,15 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     dense_flush_range(base, (size_t)alloc);
     uint32_t slot = 0;
     int rc = (int)hexora_npu_dense_map(g_h, fd, alloc, &slot);
-    if (rc != 0) { fprintf(stderr, "HEXORA_DENSE: dense_map rc=%d size=%llu\n", rc, (unsigned long long)alloc); fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -108; }
+    if (rc != 0) {
+        fprintf(stderr, "HEXORA_DENSE: dense_map rc=%d size=%llu\n", rc, (unsigned long long)alloc);
+        if (!fastrpc_munmap(g_domain, fd, base, (size_t)alloc)) rpcmem_free(base);
+        else {
+            DenseEnt* q = &g_dense[free_idx];
+            q->base = base; q->fd = fd; q->size = alloc; q->used = 2;
+        }
+        return -108;
+    }
     DenseEnt* e = &g_dense[free_idx];
     e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot;
     e->rows = rows; e->cols = cols; e->kind = kind; e->used = 1;
@@ -267,7 +291,7 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
 }
 
 int hexora_client_dense_matvec(int handle, const float* x, float* y) {
-    if (handle < 0 || handle >= HEX_DENSE_MAX || !g_dense[handle].used) return -1;
+    if (handle < 0 || handle >= HEX_DENSE_MAX || g_dense[handle].used != 1) return -1;
     DenseEnt* e = &g_dense[handle];
     if (g_h == 0 && hexora_client_open() != 0) return -2;
     return (int)hexora_npu_dense_matvec(g_h, e->dsp_slot, x, e->cols, y, e->rows,
@@ -277,11 +301,21 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
 int hexora_client_dense_release(int handle) {
     if (handle < 0 || handle >= HEX_DENSE_MAX || !g_dense[handle].used) return -1;
     DenseEnt* e = &g_dense[handle];
-    (void)hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size);
-    (void)fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size);
+    if (e->used == 1) {
+        if (hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size) != 0) return -2;
+        e->used = 2;
+    }
+    if (fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size) != 0) return -3;
     rpcmem_free(e->base);
     memset(e, 0, sizeof(*e));
     return 0;
+}
+
+static int dense_release_all(void) {
+    int ok = 1;
+    for (int i = 0; i < HEX_DENSE_MAX; ++i)
+        if (g_dense[i].used && hexora_client_dense_release(i)) ok = 0;
+    return ok;
 }
 
 int hexora_client_dense_count(void) {
@@ -301,7 +335,9 @@ int hexora_client_dense_count(void) {
 // slots (576-byte hexagon-tiled-v1 tiles, no host padding copy), then
 // dense_ffn576. Falls back to buffered pread if O_DIRECT is refused.
 // ---------------------------------------------------------------------------
-#define HEX_FEXP_POOL 512
+// Unified DSP map budget: 512 dense slots (0..511) + 511 expert slots +
+// 1 compact staging (512..1023), matching HEXORA_NDENSE_MAP=1024.
+#define HEX_FEXP_POOL 511
 typedef struct {
     void* base;
     int fd;
@@ -361,21 +397,23 @@ static int fexp_retire(FEnt* e) {
 }
 static FEnt compact_staging;
 static int g_direct_state;
-static void fexp_release_all(void) {
+static int fexp_release_all(void) {
+    int ok=1;
     g_direct_state=0;
-    if (!fexp_retire(&compact_staging)) fprintf(stderr,"HEXORA: staging unmap failed\n");
+    if (!fexp_retire(&compact_staging)) { fprintf(stderr,"HEXORA: staging unmap failed\n"); ok=0; }
 #ifdef HX_GROUP_RPC
     hx_reset_plan();
 #endif
     for (int i=0;i<HEX_FEXP_POOL;++i) {
         FEnt* e=&g_fexp[i];
-        if (!fexp_retire(e)) fprintf(stderr,"HEXORA_FEXP: could not retire slot %d\n",i);
+        if (!fexp_retire(e)) { fprintf(stderr,"HEXORA_FEXP: could not retire slot %d\n",i); ok=0; }
     }
-    fexp_capacity=-1; fexp_hits=fexp_misses=fexp_bytes=g_fexp_clock=0;
+    if (ok) { fexp_capacity=-1; fexp_hits=fexp_misses=fexp_bytes=g_fexp_clock=0; }
+    return ok;
 }
 
 
-// A permanent direct-I/O rejection on rpcmem should cost one probe per
+// A permanent direct-I/O rejection on rpcmem should cost one probe pe
 // session. Never serve a partial result. Group reads use buffered I/O.
 static int fexp_read(const char* path, void* base, int bytes, long long off) {
     if (g_direct_state>=0) {
@@ -494,7 +532,7 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
         int h=handles[i];
         if (h<0 || h>=HEX_DENSE_MAX) return -2;
         const DenseEnt* e=&g_dense[h];
-        if (!e->used || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
+        if (e->used!=1 || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
         plan[3*i]=e->dsp_slot;
         plan[3*i+1]=e->rows;
         plan[3*i+2]=e->kind;

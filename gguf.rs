@@ -78,10 +78,19 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// Checked element count: returns None on dimension overflow.
+    pub fn checked_elements(&self) -> Option<u64> {
+        self.dims.iter().try_fold(1u64, |a, &b| a.checked_mul(b))
+    }
     pub fn elements(&self) -> u64 {
-        self.dims.iter().product()
+        self.checked_elements().unwrap_or(0)
     }
 }
+
+pub const MAX_GGUF_STRING_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_GGUF_ARRAY_ELEMS: u64 = 16_000_000;
+pub const MAX_GGUF_ITEMS: u64 = 1_000_000;
+pub const MAX_GGUF_METADATA_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Gguf {
@@ -96,11 +105,17 @@ pub struct Gguf {
 
 struct ByteReader<R: Read> {
     inner: R,
+    budget: usize,
 }
 
 impl<R: Read> ByteReader<R> {
     fn new(inner: R) -> Self {
-        Self { inner }
+        Self { inner, budget: MAX_GGUF_METADATA_BYTES }
+    }
+    fn charge(&mut self, bytes: u64) -> io::Result<()> {
+        let n = usize::try_from(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metadata size overflow"))?;
+        self.budget = self.budget.checked_sub(n).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF metadata budget exceeded"))?;
+        Ok(())
     }
     fn exact<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut b = [0u8; N];
@@ -118,8 +133,10 @@ impl<R: Read> ByteReader<R> {
     fn f32(&mut self) -> io::Result<f32> { Ok(f32::from_le_bytes(self.exact()?)) }
     fn f64(&mut self) -> io::Result<f64> { Ok(f64::from_le_bytes(self.exact()?)) }
     fn string(&mut self) -> io::Result<String> {
-        let n = self.u64()? as usize;
-        if n > 512 * 1024 * 1024 { return Err(io::Error::new(io::ErrorKind::InvalidData, "string too large")); }
+        let n = self.u64()?;
+        if n > MAX_GGUF_STRING_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidData, "string too large")); }
+        self.charge(n)?;
+        let n = n as usize;
         let mut buf = vec![0u8; n];
         self.inner.read_exact(&mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -138,8 +155,10 @@ impl<R: Read> ByteReader<R> {
             8 => Value::Str(self.string()?),
             9 => {
                 let elem_ty = self.u32()?;
-                let count = self.u64()? as usize;
-                if count > 32_000_000 { return Err(io::Error::new(io::ErrorKind::InvalidData, "array too large")); }
+                let count_u64 = self.u64()?;
+                if count_u64 > MAX_GGUF_ARRAY_ELEMS { return Err(io::Error::new(io::ErrorKind::InvalidData, "array too large")); }
+                let count = count_u64 as usize;
+                self.charge(count_u64.saturating_mul(std::mem::size_of::<Value>() as u64))?;
                 let mut v = Vec::with_capacity(count.min(1_000_000));
                 for _ in 0..count { v.push(self.value(elem_ty, depth + 1)?); }
                 Value::Array(v)
@@ -164,8 +183,13 @@ impl Gguf {
         if version != 2 && version != 3 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported GGUF version {version}")));
         }
-        let tensor_count = r.u64()? as usize;
-        let kv_count = r.u64()? as usize;
+        let tensor_count_u64 = r.u64()?;
+        let kv_count_u64 = r.u64()?;
+        if tensor_count_u64 > MAX_GGUF_ITEMS || kv_count_u64 > MAX_GGUF_ITEMS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "GGUF item count too large"));
+        }
+        let tensor_count = tensor_count_u64 as usize;
+        let kv_count = kv_count_u64 as usize;
         let mut metadata = HashMap::with_capacity(kv_count);
         let mut kv_order = Vec::with_capacity(kv_count);
         for _ in 0..kv_count {
@@ -182,9 +206,16 @@ impl Gguf {
             let n_dims = r.u32()? as usize;
             if n_dims > 8 { return Err(io::Error::new(io::ErrorKind::InvalidData, "tensor rank too high")); }
             let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims { dims.push(r.u64()?); }
+            for _ in 0..n_dims {
+                let d = r.u64()?;
+                if d > usize::MAX as u64 { return Err(io::Error::new(io::ErrorKind::InvalidData, "tensor dimension overflows usize")); }
+                dims.push(d);
+            }
             let ty = r.u32()?;
             let offset = r.u64()?;
+            let elems = dims.iter().try_fold(1u64, |a, &b| a.checked_mul(b))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tensor element count overflow"))?;
+            if elems > usize::MAX as u64 { return Err(io::Error::new(io::ErrorKind::InvalidData, "tensor element count overflows usize")); }
             tensor_index.insert(name.clone(), i);
             tensors.push(TensorInfo { name, dims, ty, offset });
         }
@@ -194,7 +225,9 @@ impl Gguf {
             .unwrap_or(32)
             .max(1);
         let pos = r.inner.seek(SeekFrom::Current(0))?;
-        let data_offset = (pos + alignment - 1) / alignment * alignment;
+        let data_offset = pos.checked_add(alignment - 1)
+            .and_then(|v| (v / alignment).checked_mul(alignment))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF data offset overflow"))?;
         Ok(Self { version, metadata, kv_order, tensors, tensor_index, alignment, data_offset })
     }
 
@@ -260,5 +293,56 @@ mod tests {
         assert_eq!(g.tensors[0].elements(), 16);
         assert_eq!(g.tensors[0].ty, 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_dimension_overflow_oversized_string_and_array() {
+        fn base(tensors: u64, kvs: u64) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&tensors.to_le_bytes());
+            b.extend_from_slice(&kvs.to_le_bytes());
+            b
+        }
+        fn check(tag: &str, b: Vec<u8>) -> io::Result<()> {
+            let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            path.push("target");
+            path.push("test-tmp");
+            let _ = std::fs::create_dir_all(&path);
+            path.push(format!("moteur_gguf_bad_{}_{}.gguf", tag, std::process::id()));
+            File::create(&path).unwrap().write_all(&b).unwrap();
+            let r = Gguf::open(&path).map(|_| ());
+            let _ = std::fs::remove_file(&path);
+            r
+        }
+        // tensor dims u64::MAX * 2 overflow
+        let mut b = base(1, 0);
+        put_str(&mut b, "t");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&u64::MAX.to_le_bytes());
+        b.extend_from_slice(&2u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        assert!(check("dims", b).is_err());
+        // single string declared above the 16 MiB cap
+        let mut b = base(0, 1);
+        put_str(&mut b, "k");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&(MAX_GGUF_STRING_BYTES + 1).to_le_bytes());
+        assert!(check("string", b).is_err());
+        // array count above cap and array byte budget
+        let mut b = base(0, 1);
+        put_str(&mut b, "k");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&(MAX_GGUF_ARRAY_ELEMS + 1).to_le_bytes());
+        assert!(check("array", b).is_err());
+        let mut b = base(0, 1);
+        put_str(&mut b, "k");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&(MAX_GGUF_METADATA_BYTES as u64 / 8 + 1).to_le_bytes());
+        assert!(check("budget", b).is_err());
     }
 }

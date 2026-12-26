@@ -1,4 +1,4 @@
-//! Optional NPU (Hexagon HTP, Unsigned PD) backend for the tiled Q4_0 expert FFN.
+﻿//! Optional NPU (Hexagon HTP, Unsigned PD) backend for the tiled Q4_0 expert FFN.
 //!
 //! Enabled only when `HEXORA_NPU=1`. On Android it loads `libhexora_npu_client.so`
 //! (our skeleton client, see `npu/hexora_npu_client.c`) from `HEXORA_NPU_LIB`
@@ -6,7 +6,7 @@
 //! once and routes `ExpertLayer` FFNs through `hexora_npu_tiled_ffn`.
 //! Every fallback is counted and reported; nothing is silently labelled HTP.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static DMA_BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -16,7 +16,57 @@ pub fn batch_stats()->(u64,u64,u64,u64) {
     (BATCHES.load(Ordering::Relaxed),DMA_BATCHES.load(Ordering::Relaxed),
      BATCH_ERRORS.load(Ordering::Relaxed),PROTECTED.load(Ordering::Relaxed))
 }
-pub fn flag(name:&str)->bool { std::env::var(name).as_deref()==Ok("1") }
+pub fn env_flag(name:&str, default:bool)->bool {
+    match std::env::var(name) {
+        Ok(v)=>match v.trim().to_ascii_lowercase().as_str() {
+            "1"|"true"|"yes"|"on"=>true,
+            "0"|"false"|"no"|"off"=>false,
+            _=>default,
+        },
+        Err(_)=>default,
+    }
+}
+pub fn flag(name:&str)->bool { env_flag(name,false) }
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+pub fn epoch() -> u64 { EPOCH.load(Ordering::Acquire) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NpuStats {
+    pub calls: u64, pub fails: u64, pub fallbacks: u64,
+    pub dense_regs: u64, pub dense_calls: u64, pub dense_fails: u64,
+    pub batches: u64, pub dma_batches: u64, pub batch_errors: u64, pub protected: u64,
+    pub groups: u64, pub group_errors: u64,
+    pub pred_calls: u64, pub pred_errors: u64,
+}
+impl NpuStats {
+    pub fn delta(&self, earlier: &NpuStats) -> NpuStats {
+        NpuStats {
+            calls: self.calls.saturating_sub(earlier.calls), fails: self.fails.saturating_sub(earlier.fails),
+            fallbacks: self.fallbacks.saturating_sub(earlier.fallbacks),
+            dense_regs: self.dense_regs.saturating_sub(earlier.dense_regs),
+            dense_calls: self.dense_calls.saturating_sub(earlier.dense_calls),
+            dense_fails: self.dense_fails.saturating_sub(earlier.dense_fails),
+            batches: self.batches.saturating_sub(earlier.batches), dma_batches: self.dma_batches.saturating_sub(earlier.dma_batches),
+            batch_errors: self.batch_errors.saturating_sub(earlier.batch_errors), protected: self.protected.saturating_sub(earlier.protected),
+            groups: self.groups.saturating_sub(earlier.groups), group_errors: self.group_errors.saturating_sub(earlier.group_errors),
+            pred_calls: self.pred_calls.saturating_sub(earlier.pred_calls), pred_errors: self.pred_errors.saturating_sub(earlier.pred_errors),
+        }
+    }
+}
+pub fn snapshot() -> NpuStats {
+    NpuStats {
+        calls: CALLS.load(Ordering::Acquire), fails: FAILS.load(Ordering::Acquire), fallbacks: FALLBACKS.load(Ordering::Acquire),
+        dense_regs: DENSE_REGS.load(Ordering::Acquire), dense_calls: DENSE_CALLS.load(Ordering::Acquire), dense_fails: DENSE_FAILS.load(Ordering::Acquire),
+        batches: BATCHES.load(Ordering::Acquire), dma_batches: DMA_BATCHES.load(Ordering::Acquire), batch_errors: BATCH_ERRORS.load(Ordering::Acquire), protected: PROTECTED.load(Ordering::Acquire),
+        groups: GROUPS.load(Ordering::Acquire), group_errors: GROUP_ERRORS.load(Ordering::Acquire),
+        pred_calls: PRED_CALLS.load(Ordering::Acquire), pred_errors: PRED_ERRORS.load(Ordering::Acquire),
+    }
+}
+pub fn reset_stats() {
+    for c in [&BATCHES,&DMA_BATCHES,&BATCH_ERRORS,&PROTECTED,&GROUPS,&GROUP_ERRORS,&CALLS,&FAILS,&FALLBACKS,&DENSE_CALLS,&DENSE_FAILS,&DENSE_REGS,&PRED_CALLS,&PRED_ERRORS] {
+        c.store(0, Ordering::Release);
+    }
+}
 pub fn note_sensitive(){PROTECTED.fetch_add(1,Ordering::Relaxed);}
 pub fn note_batch_error(){BATCH_ERRORS.fetch_add(1,Ordering::Relaxed);}
 static GROUPS: AtomicU64 = AtomicU64::new(0);
@@ -41,10 +91,7 @@ pub fn pred_stats() -> (u64, u64) {
 
 pub fn dense_requested() -> bool {
     if !requested() { return false; }
-    match std::env::var("HEXORA_NPU_DENSE") {
-        Ok(v) => !(v == "0" || v.eq_ignore_ascii_case("false")),
-        Err(_) => true,
-    }
+    env_flag("HEXORA_NPU_DENSE", true)
 }
 
 pub fn dense_stats() -> (u64, u64, u64) {
@@ -52,7 +99,7 @@ pub fn dense_stats() -> (u64, u64, u64) {
 }
 
 pub fn requested() -> bool {
-    std::env::var("HEXORA_NPU").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+    env_flag("HEXORA_NPU", false)
 }
 
 pub fn stats() -> (u64, u64, u64) {
@@ -75,7 +122,8 @@ mod imp {
     const RTLD_NOW: c_int = 2;
 
     type OpenFn = unsafe extern "C" fn() -> c_int;
-    type CloseFn = unsafe extern "C" fn();
+    type CloseFn = unsafe extern "C" fn() -> c_int;
+    type DenseRelFn = unsafe extern "C" fn(c_int) -> c_int;
     type FfnFn = unsafe extern "C" fn(*const c_void, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
     type DenseRegFn = unsafe extern "C" fn(c_int, c_int, c_int, *const c_void, c_int) -> c_int;
     type DenseMvFn = unsafe extern "C" fn(c_int, *const f32, *mut f32) -> c_int;
@@ -84,12 +132,13 @@ mod imp {
     type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
     type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
     type AdviseFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int)->c_int;
-    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn> }
+    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     static LOCK: Mutex<()> = Mutex::new(());
+    static OPENED: AtomicBool = AtomicBool::new(false);
 
     unsafe fn sym<T>(h: *mut c_void, name: &[u8]) -> Option<T> {
         let p = dlsym(h, name.as_ptr() as *const c_char);
@@ -121,12 +170,26 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0") })
+            OPENED.store(true, Ordering::Release);
+            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0") })
         }).as_ref()
     }
 
+    fn ensure_open() -> Option<&'static Client> {
+        let c = init()?;
+        if !OPENED.load(Ordering::Acquire) {
+            let _g = LOCK.lock().ok()?;
+            if !OPENED.load(Ordering::Acquire) {
+                let rc = unsafe { (c.open)() };
+                if rc != 0 { eprintln!("HEXORA_NPU: reouverture KO (rc={rc})"); return None; }
+                OPENED.store(true, Ordering::Release);
+            }
+        }
+        Some(c)
+    }
+
     pub fn batch(handles:&[i32], x:&[f32], total:usize, dma:bool)->Option<Vec<f32>> {
-        let f=init()?.batch?;
+        let f=ensure_open()?.batch?;
         if !(2..=8).contains(&handles.len()) || total>i32::MAX as usize || x.len()>i32::MAX as usize {return None;}
         let mut out=vec![0.0f32;total];
         let _lock=LOCK.lock().ok()?;
@@ -138,7 +201,7 @@ mod imp {
         Some(out)
     }
     pub fn group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
-        let f=init()?.group?;
+        let f=ensure_open()?.group?;
         let path=CString::new(path).ok()?;
         let len=ids.len().checked_mul(x.len())?;
         if ids.is_empty() || ids.len()>8 || layer>=layers || x.is_empty() ||
@@ -153,7 +216,7 @@ mod imp {
         Some(y)
     }
     pub fn advise(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize) -> bool {
-        let c=match init() { Some(c)=>c, None=>return false };
+        let c=match ensure_open() { Some(c)=>c, None=>return false };
         let Some(f)=c.advise else { return false };
         let Ok(path)=CString::new(path) else { return false };
         if ids.is_empty() || ids.len()>8 || layer>=layers || [layers,stride].iter().any(|&v|v>i32::MAX as usize) { return false; }
@@ -166,11 +229,11 @@ mod imp {
 
     pub fn available() -> bool {
         if !super::requested() { return false; }
-        init().is_some()
+        ensure_open().is_some()
     }
 
     pub fn tiled_ffn(w: &[u8], x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
-        let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
+        let c = match ensure_open() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || w.len() > i32::MAX as usize { return Err("dimensions expert invalides".into()); }
         let need = embd.checked_mul(ff).and_then(|v| v.checked_div(32)).and_then(|v| v.checked_mul(18)).and_then(|v| v.checked_mul(3))
             .ok_or_else(|| "taille expert overflow".to_string())?;
@@ -194,13 +257,35 @@ mod imp {
 
     #[allow(dead_code)]
     pub fn shutdown() {
-        if let Some(Some(c)) = CLIENT.get() { unsafe { (c.close)(); } }
+        let Ok(_g) = LOCK.lock() else { return };
+        let was_open = OPENED.load(Ordering::Acquire);
+        if let Some(Some(c)) = CLIENT.get() {
+            let rc = unsafe { (c.close)() };
+            if rc != 0 {
+                eprintln!("HEXORA_NPU: fermeture differee (mapping vivant, rc={rc})");
+                return;
+            }
+        }
+        OPENED.store(false, Ordering::Release);
+        if was_open { EPOCH.fetch_add(1, Ordering::AcqRel); }
+    }
+
+    pub fn dense_release(h: i32) {
+        if h < 0 || !OPENED.load(Ordering::Acquire) { return; }
+        if let Some(Some(c)) = CLIENT.get() {
+            if let Some(f) = c.dense_rel {
+                if let Ok(_g) = LOCK.lock() {
+                    let rc = unsafe { f(h) };
+                    if rc != 0 { eprintln!("HEXORA_DENSE: release handle={h} rc={rc}"); }
+                }
+            }
+        }
     }
 
     /// Tile a GGUF-quantized dense tensor into an rpcmem block and map it
     /// zero-copy into the DSP. Returns a client handle (>= 0).
     pub fn dense_register(ty: u32, rows: usize, cols: usize, src: &[u8]) -> Result<i32, String> {
-        let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
+        let c = match ensure_open() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.dense_reg { Some(f) => f, None => return Err("client sans dense_register".into()) };
         if rows == 0 || cols == 0 || rows > i32::MAX as usize || cols > i32::MAX as usize || src.len() > i32::MAX as usize { return Err("dimensions invalides".into()); }
         let _g = LOCK.lock().map_err(|_| "verrou NPU empoisonne".to_string())?;
@@ -213,7 +298,7 @@ mod imp {
     }
 
     pub fn tiled_ffn_file(path: &str, off: u64, bytes: usize, x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
-        let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
+        let c = match ensure_open() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.exp_file { Some(f) => f, None => return Err("client sans expert_file_ffn".into()) };
         if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || bytes > i32::MAX as usize || off > i64::MAX as u64 { return Err("dimensions expert invalides".into()); }
         let need = embd.checked_mul(ff).and_then(|v| (v / 32).checked_mul(54)).ok_or("taille expert overflow")?;
@@ -235,7 +320,7 @@ mod imp {
 
     /// Dense matrix-vector product on HTP over a registered (zero-copy) tensor.
     pub fn dense_matvec(handle: i32, x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>, String> {
-        let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
+        let c = match ensure_open() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.dense_mv { Some(f) => f, None => return Err("client sans dense_matvec".into()) };
         if x.len() != cols { return Err(format!("dense cols {cols} != input {}", x.len())); }
         let mut y = vec![0.0f32; rows];
@@ -263,6 +348,7 @@ mod imp {
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
         Err("NPU backend uniquement sur Android".into())
     }
+    pub fn dense_release(_: i32) {}
     pub fn dense_register(_ty: u32, _rows: usize, _cols: usize, _src: &[u8]) -> Result<i32, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -276,7 +362,7 @@ mod imp {
     pub fn shutdown() {}
 }
 
-pub use imp::{available, shutdown, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
+pub use imp::{available, shutdown, dense_release, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
 
 pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
     let v=imp::group(path,layer,layers,ids,stride,x,ff);
@@ -285,3 +371,5 @@ pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usi
 }
 
 pub use imp::{advise, batch};
+
+

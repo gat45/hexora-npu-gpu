@@ -14,8 +14,9 @@ pub struct WeightStore {
     pub map: MappedFile,
     /// Raw expert files (layer_000.bin ...) mapped on demand.
     experts: Vec<Option<MappedFile>>,
-    /// Dense NPU tensor handles keyed by tensor name (negative = disabled).
-    npu_handles: Mutex<HashMap<String, i32>>,
+    /// Dense NPU handles keyed by tensor name, with the NPU session epoch
+    /// so a close/reopen cycle cannot reuse stale DSP slots.
+    npu_handles: Mutex<HashMap<String, (u64, i32)>>,
 }
 
 impl WeightStore {
@@ -70,8 +71,17 @@ impl WeightStore {
             let bytes=usize::try_from(row_bytes(t.ty,cols as u64)?).ok()?.checked_mul(rows)?;
             let data=self.tensor_bytes(name).ok()?.get(..bytes)?;
             sizes[i]=rows;
-            let mut cache=self.npu_handles.lock().ok()?;
-            let h=*cache.entry(name.clone()).or_insert_with(||crate::npu::dense_register(t.ty,rows,cols,data).unwrap_or(-1));
+            let epoch=crate::npu::epoch();
+            let h={
+                let mut cache=self.npu_handles.lock().ok()?;
+                match cache.get(name).copied() {
+                    Some((e,h)) if e==epoch && h>=0 => h,
+                    _ => match crate::npu::dense_register(t.ty,rows,cols,data) {
+                        Ok(h)=>{cache.insert(name.clone(),(epoch,h));h}
+                        Err(e)=>{eprintln!("HEXORA_NPU dense register {name}: {e}");-1}
+                    }
+                }
+            };
             if h<0 {crate::npu::note_batch_error();return None;}
             handles[i]=h;
         }
@@ -144,16 +154,15 @@ impl WeightStore {
             && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0)
             && rows >= 32 && cols >= 32 && rows.saturating_mul(cols) >= 65_536
         {
-            let cached = self.npu_handles.lock().ok().and_then(|m| m.get(name).copied());
-            let handle = match cached {
-                Some(h) => h,
-                None => {
-                    let h = match crate::npu::dense_register(ty, rows, cols, data) {
-                        Ok(h) => h,
+            let epoch = crate::npu::epoch();
+            let handle = {
+                let mut cache = self.npu_handles.lock().map_err(|_| "dense handle lock poisoned")?;
+                match cache.get(name).copied() {
+                    Some((e, h)) if e == epoch && h >= 0 => h,
+                    _ => match crate::npu::dense_register(ty, rows, cols, data) {
+                        Ok(h) => { cache.insert(name.to_string(), (epoch, h)); h }
                         Err(e) => { eprintln!("HEXORA_NPU dense register {name}: {e}"); -1 }
-                    };
-                    if let Ok(mut m) = self.npu_handles.lock() { m.insert(name.to_string(), h); }
-                    h
+                    },
                 }
             };
             if handle >= 0 {
@@ -310,5 +319,15 @@ mod sensitive_tests {
         }
         assert!(WeightStore::protected("blk.7.attn_output.weight",2048));
         assert!(!WeightStore::protected("blk.1.ffn_up_shexp.weight",256));
+    }
+}
+
+impl Drop for WeightStore {
+    fn drop(&mut self) {
+        let epoch = crate::npu::epoch();
+        let cache = self.npu_handles.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, (e, handle)) in cache.drain() {
+            if handle >= 0 && e == epoch { crate::npu::dense_release(handle); }
+        }
     }
 }

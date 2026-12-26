@@ -152,7 +152,7 @@ impl Qwen4Model {
         if mib == 0 || layers == 0 || stride == 0 || count == 0 { return false; }
         let size = (stride + 8191) & !4095;
         let slots = ((mib as u64) << 20) / size as u64;
-        let cap = slots.min(512) as usize;
+        let cap = slots.min(511) as usize; // HEX_FEXP_POOL (511) + 1 staging slot
         if cap < count { return false; }
         if cap / count >= layers { return false; }
         let keep = if layers > 1 { (cap - count) / (layers - 1) } else { 0 };

@@ -13,6 +13,9 @@
 #include <qurt_hvx.h>
 
 #define HEXORA_NDENSE_MAP 1024
+// Unified budget: 512 dense-tensor slots [0,512), 511 expert slots and
+// 1 compact staging slot [512,1024). Host client mirrors these limits.
+#define HEXORA_DENSE_SLOTS 512
 static uint8_t* g_dense_va[HEXORA_NDENSE_MAP];
 static uint64_t g_dense_sz[HEXORA_NDENSE_MAP];
 
@@ -20,7 +23,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_map)(remote_handle64 h, int32 fd, uint64 
     (void)h;
     if (!slot || size == 0 || fd < 0) return AEE_EBADPARM;
     int idx = -1;
-    for (int i = 0; i < HEXORA_NDENSE_MAP; ++i) {
+    for (int i = 0; i < HEXORA_DENSE_SLOTS; ++i) {
         if (!g_dense_va[i]) { idx = i; break; }
     }
     if (idx < 0) return AEE_ENOMEMORY;
@@ -50,7 +53,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_map_nc)(remote_handle64 h, int32 fd, uint
     (void)h;
     if (!slot || size == 0 || fd < 0) return AEE_EBADPARM;
     int idx = -1;
-    for (int i = 0; i < HEXORA_NDENSE_MAP; ++i) { if (!g_dense_va[i]) { idx = i; break; } }
+    for (int i = HEXORA_DENSE_SLOTS; i < HEXORA_NDENSE_MAP; ++i) { if (!g_dense_va[i]) { idx = i; break; } }
     if (idx < 0) return AEE_ENOMEMORY;
     uint64_t dsp_va = 0;
     HAP_mem_req_payload_t payload;
