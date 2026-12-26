@@ -802,6 +802,7 @@ typedef struct {
     uint32_t dsp_handle; // value passed to DSP (slab tag + sub + slab slot)
     int slab;            // 0 = direct mapping, else slab index + 1
     unsigned char busy, prefetched;
+    long long pend_off;  // target offset while a prefetch job is in flight
     struct stat identity;
     int valid;
     long long off;

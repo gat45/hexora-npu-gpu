@@ -46,6 +46,8 @@ static uint64_t hx_pred_requested, hx_pred_submitted, hx_pred_failed, hx_pred_re
 static uint64_t hx_pred_matched, hx_pred_ready, hx_pred_late;
 static uint64_t hx_pred_wasted_bytes, hx_pred_wait_ns, hx_pred_advice_errors;
 static uint64_t hx_pred_prefetched, hx_pred_prefetch_bytes;
+static uint64_t hx_pred_unused_loaded, hx_pred_evicted_unused, hx_pred_dup_skipped;
+static uint64_t hx_pred_late_wait_ns;
 static void hx_pf_schedule(int layer, int bytes);
 
 int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* ids,
@@ -151,6 +153,8 @@ static void hx_reset_plan(void) {
     hx_pred_matched=hx_pred_ready=hx_pred_late=0;
     hx_pred_wasted_bytes=hx_pred_wait_ns=hx_pred_advice_errors=0;
     hx_pred_prefetched=hx_pred_prefetch_bytes=0;
+    hx_pred_unused_loaded=hx_pred_evicted_unused=hx_pred_dup_skipped=0;
+    hx_pred_late_wait_ns=0;
     hx_hits_ahead=hx_hints=hx_advice_errors=0;
     hx_width=hx_item=0;
     hx_read_bytes=hx_hits=hx_groups=0;
@@ -314,6 +318,7 @@ static void* hx_pf_worker(void* arg) {
             e->valid = 0;
         }
         e->busy = 0;
+        e->pend_off = 0;
         if (j->layer >= 0 && j->layer < HX_HISTORY && hx_pf_pending[j->layer] > 0)
             hx_pf_pending[j->layer]--;
         pthread_cond_broadcast(&hx_pf_cv);
@@ -377,6 +382,12 @@ static void hx_pf_schedule(int layer, int bytes) {
                 same_file(&p->identity, &e->identity)) { resident = 1; break; }
         }
         if (resident) continue;
+        int dup_inflight = 0;
+        for (int k = first; k < limit; k++) {
+            FEnt* e = &g_fexp[k];
+            if (e->busy && e->pend_off == (long long)off) { dup_inflight = 1; break; }
+        }
+        if (dup_inflight) { ++hx_pred_dup_skipped; continue; }
         int victim = -1;
         uint64_t best = UINT64_MAX;
         for (int k = first; k < limit; k++) {
@@ -396,7 +407,10 @@ static void hx_pf_schedule(int layer, int bytes) {
         if (!e->used) {
             if (!hx_map_entry(e, bytes)) continue;
         }
-        if (e->valid && e->prefetched) hx_pred_wasted_bytes += (uint64_t)e->bytes;
+        if (e->valid && e->prefetched) {
+            ++hx_pred_evicted_unused;
+            hx_pred_wasted_bytes += (uint64_t)e->bytes;
+        }
         int fd = dup(p->fd_plus_one - 1);
         if (fd < 0) continue;
         HxPfJob* job = (HxPfJob*)malloc(sizeof(*job));
@@ -404,6 +418,7 @@ static void hx_pf_schedule(int layer, int bytes) {
         e->valid = 0;
         e->prefetched = 0;
         e->busy = 1;
+        e->pend_off = (long long)off;
         job->slot = victim; job->layer = layer; job->bytes = bytes;
         job->off = off; job->fd = fd; job->identity = p->identity; job->next = NULL;
         if (hx_pf_tail) hx_pf_tail->next = job; else hx_pf_head = job;
@@ -459,8 +474,22 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     if (fstat(fd,&before) || !S_ISREG(before.st_mode) || before.st_size<bytes) goto done;
     hx_layers=layers;
     pthread_mutex_lock(&hx_bank_mu); locked=1;
-    if (hx_async && layer>=0 && layer<HX_HISTORY)
+    if (hx_async && layer>=0 && layer<HX_HISTORY && hx_pf_pending[layer]>0) {
+        // Correctly predicted expert still in flight when demand arrives:
+        // count the requested routes that are not ready yet, then wait.
+        int sfirst = hx_width * layer / hx_layers;
+        int slimit = hx_width * (layer + 1) / hx_layers;
+        for (int r = 0; r < count; r++) {
+            uint64_t off = (uint64_t)ids[r] * (uint64_t)bytes;
+            for (int k = sfirst; k < slimit; k++) {
+                FEnt* e = &g_fexp[k];
+                if (e->busy && e->pend_off == (long long)off) { ++hx_pred_late; break; }
+            }
+        }
+        uint64_t w0 = dq_now_ns();
         while (hx_pf_pending[layer]>0) pthread_cond_wait(&hx_pf_cv,&hx_bank_mu);
+        hx_pred_late_wait_ns += dq_now_ns() - w0;
+    }
     // Demand loads (this group call) take priority over starting new
     // look-ahead prefetch reads; the worker resumes when we release the
     // bank lock for the DSP transaction.
@@ -517,6 +546,20 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
         }
     }
     hx_pred[layer].pending=0;
+    // Prefetched slots in this layer slice that the actual routes did not
+    // request: loaded but never demanded (count once, then clear the flag).
+    if (hx_async) {
+        int sfirst = hx_width * layer / hx_layers;
+        int slimit = hx_width * (layer + 1) / hx_layers;
+        for (int k = sfirst; k < slimit; k++) {
+            FEnt* e = &g_fexp[k];
+            if (e->valid && e->prefetched) {
+                ++hx_pred_unused_loaded;
+                hx_pred_wasted_bytes += (uint64_t)e->bytes;
+                e->prefetched = 0;
+            }
+        }
+    }
     for (int r=0;r<count;r++) {
         int i=pick[r];
         if (i<0) {
@@ -540,7 +583,10 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             if (i<0) goto done;
             pinned[i]=1;
             FEnt* e=&g_fexp[i];
-            if (e->valid && e->prefetched) hx_pred_wasted_bytes += (uint64_t)e->bytes;
+            if (e->valid && e->prefetched) {
+                ++hx_pred_evicted_unused;
+                hx_pred_wasted_bytes += (uint64_t)e->bytes;
+            }
             e->valid=0;
             e->prefetched=0;
             hx_uses[i]=1;
@@ -657,7 +703,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             (unsigned long long)(hx_t_map/1000000ull),(unsigned long long)(hx_t_read/1000000ull),
             (unsigned long long)(hx_t_flush/1000000ull),(unsigned long long)hx_n_miss);
     if (fexp_profile && layer==layers-1)
-        fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu pred_requested=%llu pred_submitted=%llu pred_failed=%llu pred_resident=%llu pred_matched=%llu pred_ready=%llu pred_late=%llu pred_wasted_bytes=%llu pred_wait_us=%llu pred_errors=%llu pred_prefetched=%llu pred_prefetch_bytes=%llu\n",
+        fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu pred_requested=%llu pred_submitted=%llu pred_failed=%llu pred_resident=%llu pred_matched=%llu pred_ready=%llu pred_late=%llu pred_wasted_bytes=%llu pred_wait_us=%llu pred_errors=%llu pred_prefetched=%llu pred_prefetch_bytes=%llu pred_unused_loaded=%llu pred_evicted_unused=%llu pred_dup_skipped=%llu pred_late_wait_us=%llu\n",
             (unsigned long long)hx_groups,(unsigned long long)hx_hits,
             (unsigned long long)hx_read_bytes,banks,hx_width,keep,(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead,(unsigned long long)hx_advice_errors,
             (unsigned long long)hx_pred_requested,(unsigned long long)hx_pred_submitted,
@@ -665,7 +711,9 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             (unsigned long long)hx_pred_matched,(unsigned long long)hx_pred_ready,
             (unsigned long long)hx_pred_late,(unsigned long long)hx_pred_wasted_bytes,
             (unsigned long long)(hx_pred_wait_ns/1000ull),(unsigned long long)hx_pred_advice_errors,
-            (unsigned long long)hx_pred_prefetched,(unsigned long long)hx_pred_prefetch_bytes);
+            (unsigned long long)hx_pred_prefetched,(unsigned long long)hx_pred_prefetch_bytes,
+            (unsigned long long)hx_pred_unused_loaded,(unsigned long long)hx_pred_evicted_unused,
+            (unsigned long long)hx_pred_dup_skipped,(unsigned long long)(hx_pred_late_wait_ns/1000ull));
 done:
     if (locked) {
         if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;

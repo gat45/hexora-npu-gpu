@@ -86,6 +86,7 @@ fn main() {
     let experts_dir = Path::new(&args[2]);
     let mut token: u32 = 248045; // <|im_start|>
     let mut steps: usize = 1;
+    let mut passes: usize = 1;
     let mut prompt: Option<String> = None;
     let mut chat = false;
     let mut max_new: usize = 8;
@@ -108,6 +109,7 @@ fn main() {
                 prompt = Some(text); i += 2;
             }
             "--ctx" if i + 1 < args.len() => { ctx = args[i+1].parse().expect("invalid --ctx"); i += 2; }
+            "--passes" if i + 1 < args.len() => { passes = args[i+1].parse().unwrap_or(1); i += 2; }
             "--logits-dir" if i + 1 < args.len() => { logits_dir = Some(args[i+1].clone().into()); i += 2; }
             "--require-npu" => { require_npu = true; i += 1; }
             "--tokenizer-only" => { tokenizer_only = true; i += 1; }
@@ -198,23 +200,28 @@ fn main() {
         return;
     }
 
-    let mut cur = token;
-    for step in 0..steps {
-        let t = Instant::now();
-        let logits = match m.forward_token(cur) {
-            Ok(v) => v,
-            Err(e) => { println!("QWEN4_STEP_FAIL step={step} {e}"); std::process::exit(1); }
-        };
-        let finite = logits.iter().all(|v| v.is_finite());
-        let mut idx: Vec<usize> = (0..logits.len()).collect();
-        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        let top: Vec<String> = idx.iter().take(5).map(|&i| {
-            let txt = m.tokenizer.token_text(i as u32).unwrap_or("?").replace('\n', "\\n");
-            format!("{}:{:.3}:{}", i, logits[i], txt)
-        }).collect();
-        println!("QWEN4_STEP_OK step={step} token_in={cur} ms={} vocab={} finite={} top5=[{}]",
-            t.elapsed().as_millis(), logits.len(), finite, top.join(","));
-        cur = idx[0] as u32;
+    for pass in 0..passes.max(1) {
+        if pass > 0 {
+            if let Err(e) = m.reset() { println!("QWEN4_RESET_FAIL {e}"); std::process::exit(1); }
+        }
+        let mut cur = token;
+        for step in 0..steps {
+            let t = Instant::now();
+            let logits = match m.forward_token(cur) {
+                Ok(v) => v,
+                Err(e) => { println!("QWEN4_STEP_FAIL pass={pass} step={step} {e}"); std::process::exit(1); }
+            };
+            let finite = logits.iter().all(|v| v.is_finite());
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top: Vec<String> = idx.iter().take(5).map(|&i| {
+                let txt = m.tokenizer.token_text(i as u32).unwrap_or("?").replace('\n', "\\n");
+                format!("{}:{:.3}:{}", i, logits[i], txt)
+            }).collect();
+            println!("QWEN4_STEP_OK pass={pass} step={step} token_in={cur} ms={} vocab={} finite={} top5=[{}]",
+                t.elapsed().as_millis(), logits.len(), finite, top.join(","));
+            cur = idx[0] as u32;
+        }
     }
     report_npu(require_npu);
     println!("QWEN4_RUN_DONE");
