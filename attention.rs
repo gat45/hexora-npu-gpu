@@ -208,28 +208,39 @@ pub fn attn_step(
     let scale = 1.0f32 / (hd as f32).sqrt();
     let n_rep = (nh / nkv).max(1);
     let mut attn = vec![0.0f32; nh * vd];
-    for h in 0..nh {
-        let kvh = h / n_rep;
-        let q = &qs[h * hd..(h + 1) * hd];
-        let kc = &st.k[kvh];
-        let vc = &st.v[kvh];
-        let mut scores = Vec::with_capacity(selected.len());
-        for &t in &selected {
-            let kt = &kc[t * hd..(t + 1) * hd];
-            let mut acc = 0.0f64;
-            for i in 0..hd { acc += q[i] as f64 * kt[i] as f64; }
-            scores.push(acc as f32 * scale);
+    let attn_ptr = attn.as_mut_ptr() as usize;
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4).min(nh);
+    let qs_s = &qs[..];
+    let gates_s = &gates[..];
+    let selected_s = &selected[..];
+    let kc_all = &st.k[..];
+    let vc_all = &st.v[..];
+    crate::pool::run(workers, |tid, nthr| {
+        let per = (nh + nthr - 1) / nthr;
+        let h0 = tid * per;
+        let h1 = (h0 + per).min(nh);
+        for h in h0..h1 {
+            let kvh = h / n_rep;
+            let q = &qs_s[h * hd..(h + 1) * hd];
+            let kc = &kc_all[kvh];
+            let vc = &vc_all[kvh];
+            let mut scores = Vec::with_capacity(selected_s.len());
+            for &t in selected_s {
+                let kt = &kc[t * hd..(t + 1) * hd];
+                let mut acc = 0.0f64;
+                for i in 0..hd { acc += q[i] as f64 * kt[i] as f64; }
+                scores.push(acc as f32 * scale);
+            }
+            softmax(&mut scores);
+            let o = unsafe { std::slice::from_raw_parts_mut((attn_ptr as *mut f32).add(h * vd), vd) };
+            for (ti, &t) in selected_s.iter().enumerate() {
+                let w = scores[ti];
+                let vt = &vc[t * vd..(t + 1) * vd];
+                for i in 0..vd.min(hd) { o[i] += w * vt[i]; }
+            }
+            for i in 0..vd.min(hd) { o[i] *= sigmoid(gates_s[h * hd + i]); }
         }
-        softmax(&mut scores);
-        let o = &mut attn[h * vd..(h + 1) * vd];
-        for (ti, &t) in selected.iter().enumerate() {
-            let w = scores[ti];
-            let vt = &vc[t * vd..(t + 1) * vd];
-            for i in 0..vd.min(hd) { o[i] += w * vt[i]; }
-        }
-        // output sigmoid gate (per head dims; vd==hd for qwen4exp)
-        for i in 0..vd.min(hd) { o[i] *= sigmoid(gates[h * hd + i]); }
-    }
+    });
     ws.matvec(&format!("{p}.attn_output.weight"), &attn)
 }
 
