@@ -51,7 +51,10 @@ impl Qwen4Model {
         for _ in 0..cfg.n_layer { layers.push(LayerStates { ssm: None, attn: None }); }
         let ple_state = if cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&cfg)) };
         let stride = (cfg.n_embd / 32) * (cfg.expert_ff / 32) * 1728;
-        let predictor = if crate::npu::flag("HEXORA_PREDICT") && cfg.n_expert > 0
+        // MobiInfer enables expert look-ahead prefetch by default when the
+        // bank/chunk path is active; HEXORA_PREDICT=0 disables it.
+        let pred_default = crate::npu::available() && crate::npu::group_requested();
+        let predictor = if crate::npu::env_flag("HEXORA_PREDICT", pred_default) && cfg.n_expert > 0
             && (Self::bank_needs_prediction(cfg.n_layer, cfg.n_used, cfg.n_expert, stride)
                 || crate::npu::flag("HEXORA_PREDICT_ALWAYS")) {
             Some(crate::lookahead::Predictor::new(cfg.n_layer, cfg.n_expert))

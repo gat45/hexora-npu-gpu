@@ -176,7 +176,9 @@ static int hx_plan(int bytes, int count) {
     hx_lfu=pol && !strcmp(pol,"lfu");
     const char* asy=getenv("HEXORA_LOOKAHEAD_PREFETCH");
     if (!asy) asy=getenv("HEXORA_BANK_ASYNC");
-    hx_async=asy && !strcmp(asy,"1");
+    // MobiInfer's lookahead prefetch is on by default with the bank/chunk
+    // path; HEXORA_LOOKAHEAD_PREFETCH=0 disables it.
+    hx_async = (asy && *asy) ? (strcmp(asy,"0") != 0) : 1;
     const char* dep=getenv("HEXORA_LOOKAHEAD_PREFETCH_DEPTH");
     if (dep && *dep) {
         int d=atoi(dep);

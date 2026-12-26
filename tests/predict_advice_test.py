@@ -45,6 +45,7 @@ int main(void){
  setenv("HEXORA_BANK_MIB","2",1);
  setenv("HEXORA_BANK_PREFETCH","1",1);
  setenv("HEXORA_BANK_AHEAD","0",1);
+ setenv("HEXORA_LOOKAHEAD_PREFETCH","0",1);
  uint32_t ids[8]={0,1,2,3,4,5,6,7};
  for(int l=0;l<40;l++) assert(!hexora_client_group(files[l],l,40,ids,8,sizeof w,x,32,32,y));
  uint64_t req0=hx_pred_requested, sub0=hx_pred_submitted;
