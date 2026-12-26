@@ -72,6 +72,7 @@ impl Qwen4Model {
     }
 
     pub fn reset(&mut self) {
+        crate::ssm::gdn_reset();
         self.layers = (0..self.cfg.n_layer).map(|_| LayerStates { ssm: None, attn: None }).collect();
         self.ple_state = if self.cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&self.cfg)) };
         if self.predictor.is_some() {

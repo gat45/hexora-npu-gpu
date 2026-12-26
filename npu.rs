@@ -135,7 +135,10 @@ mod imp {
     type HcMixFn=unsafe extern "C" fn(c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
     type MathProbeFn=unsafe extern "C" fn(*const f32,c_int,*mut f32)->c_int;
     type GroupSharedFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,c_int,c_int,c_int,*const f32,*mut f32,*mut f32)->c_int;
-    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, math_probe: Option<MathProbeFn> }
+    type GdnInitFn=unsafe extern "C" fn(c_int,c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32)->c_int;
+    type GdnStepFn=unsafe extern "C" fn(c_int,*const f32,c_int,*const f32,c_int,*const f32,*const f32,c_int,f32,c_int,*mut f32,c_int)->c_int;
+    type GdnResetFn=unsafe extern "C" fn()->c_int;
+    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, gdn_init: Option<GdnInitFn>, gdn_step: Option<GdnStepFn>, gdn_reset: Option<GdnResetFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, math_probe: Option<MathProbeFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -174,7 +177,7 @@ mod imp {
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
             OPENED.store(true, Ordering::Release);
-            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), math_probe:sym(h,b"hexora_client_math_probe\0") })
+            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), gdn_init: sym(h,b"hexora_client_gdn_init\0"), gdn_step: sym(h,b"hexora_client_gdn_step\0"), gdn_reset: sym(h,b"hexora_client_gdn_reset\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), math_probe:sym(h,b"hexora_client_math_probe\0") })
         }).as_ref()
     }
 
@@ -238,6 +241,30 @@ mod imp {
         GROUPS.fetch_add(1,Ordering::Relaxed);
         CALLS.fetch_add(1,Ordering::Relaxed);
         Some((y,sy))
+    }
+    pub fn gdn_init(layer:usize,dc:usize,cc:usize,ds:usize,nv:usize,nkh:usize,inner:usize,
+                    conv_w:&[f32],norm_w:&[f32])->bool {
+        let c=match ensure_open() { Some(c)=>c, None=>return false };
+        let Some(f)=c.gdn_init else { return false; };
+        if layer>=64 || conv_w.len()!=dc*cc || norm_w.len()!=ds { return false; }
+        let _g=match LOCK.lock() { Ok(g)=>g, Err(_)=>return false };
+        unsafe { f(layer as c_int,dc as c_int,cc as c_int,ds as c_int,nv as c_int,nkh as c_int,inner as c_int,
+            conv_w.as_ptr(),norm_w.as_ptr()) == 0 }
+    }
+    pub fn gdn_step(layer:usize,mixed:&[f32],cc:usize,z:&[f32],inner:usize,beta:&[f32],alpha:&[f32],nv:usize,
+                    eps:f32,handle:i32,out:&mut [f32],embd:usize)->bool {
+        let c=match ensure_open() { Some(c)=>c, None=>return false };
+        let Some(f)=c.gdn_step else { return false; };
+        if layer>=64 || mixed.len()!=cc || z.len()!=inner || beta.len()!=nv || alpha.len()!=nv || out.len()!=embd { return false; }
+        let _g=match LOCK.lock() { Ok(g)=>g, Err(_)=>return false };
+        unsafe { f(layer as c_int,mixed.as_ptr(),cc as c_int,z.as_ptr(),inner as c_int,
+            beta.as_ptr(),alpha.as_ptr(),nv as c_int,eps,handle as c_int,out.as_mut_ptr(),embd as c_int) == 0 }
+    }
+    pub fn gdn_reset()->bool {
+        let c=match ensure_open() { Some(c)=>c, None=>return false };
+        let Some(f)=c.gdn_reset else { return false; };
+        let _g=match LOCK.lock() { Ok(g)=>g, Err(_)=>return false };
+        unsafe { f() == 0 }
     }
     pub fn advise(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize) -> bool {
         let c=match ensure_open() { Some(c)=>c, None=>return false };
@@ -395,6 +422,9 @@ mod imp {
     pub fn hc_mix(_:i32,_:i32,_:&[f32],_:usize,_:usize,_:&mut [f32])->bool { false }
     pub fn math_probe(_: &[f32]) -> Option<Vec<f32>> { None }
     pub fn group_shared(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize,_:i32,_:usize,_:usize,_:&[f32]) -> Option<(Vec<f32>, Vec<f32>)> { None }
+    pub fn gdn_init(_:usize,_:usize,_:usize,_:usize,_:usize,_:usize,_:usize,_:&[f32],_:&[f32])->bool { false }
+    pub fn gdn_step(_:usize,_:&[f32],_:usize,_:&[f32],_:usize,_:&[f32],_:&[f32],_:usize,_:f32,_:i32,_:&mut [f32],_:usize)->bool { false }
+    pub fn gdn_reset()->bool { false }
     pub fn dense_register(_ty: u32, _rows: usize, _cols: usize, _src: &[u8]) -> Result<i32, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -408,7 +438,7 @@ mod imp {
     pub fn shutdown() {}
 }
 
-pub use imp::{available, shutdown, dense_release, hc_mix, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file, math_probe};
+pub use imp::{available, shutdown, dense_release, hc_mix, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file, math_probe, gdn_init, gdn_step, gdn_reset};
 
 pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
     let v=imp::group(path,layer,layers,ids,stride,x,ff);

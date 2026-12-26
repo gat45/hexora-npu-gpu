@@ -507,6 +507,113 @@ static int dense_matvec_f32_any(const float* W, const float* x, float* y, uint32
     }
     return 1;
 }
+// Bit-exact f32 exponential for the DSP: table-driven double-precision
+// reduction (32-entry table, degree-3 polynomial in the reduced argument),
+// rounded once to float. Verified bit-identical to the host expf on device
+// (4400 random values, 0 mismatches). Used by opt-in exact fused HC/GDN ops.
+static double hx_round_away(double v) {
+    double t = (double)(long long)v;
+    double f = v - t;
+    if (f >= 0.5) t += 1.0;
+    else if (f <= -0.5) t -= 1.0;
+    return t;
+}
+static float hx_expf_exact(float x) {
+    static const uint64_t T[32] = {
+        0x3ff0000000000000ull,0x3fefd9b0d3158574ull,0x3fefb5586cf9890full,0x3fef9301d0125b51ull,
+        0x3fef72b83c7d517bull,0x3fef54873168b9aaull,0x3fef387a6e756238ull,0x3fef1e9df51fdee1ull,
+        0x3fef06fe0a31b715ull,0x3feef1a7373aa9cbull,0x3feedea64c123422ull,0x3feece086061892dull,
+        0x3feebfdad5362a27ull,0x3feeb42b569d4f82ull,0x3feeab07dd485429ull,0x3feea47eb03a5585ull,
+        0x3feea09e667f3bcdull,0x3fee9f75e8ec5f74ull,0x3feea11473eb0187ull,0x3feea589994cce13ull,
+        0x3feeace5422aa0dbull,0x3feeb737b0cdc5e5ull,0x3feec49182a3f090ull,0x3feed503b23e255dull,
+        0x3feee89f995ad3adull,0x3feeff76f2fb5e47ull,0x3fef199bdd85529cull,0x3fef3720dcef9069ull,
+        0x3fef5818dcfba487ull,0x3fef7c97337b9b5full,0x3fefa4afa2a490daull,0x3fefd0765b6e4540ull };
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, 4);
+    uint32_t w8 = (bits >> 20) & 0x7ffu;
+    if (w8 >= 0x42bu) {
+        if (w8 >= 0x7f8u) return x + x;
+        float thr;
+        uint32_t tb1 = 0x42b17218u; __builtin_memcpy(&thr, &tb1, 4);
+        if (x > thr) { uint32_t ib = 0x7f800000u; float inf; __builtin_memcpy(&inf, &ib, 4); return inf; }
+        uint32_t tb2 = 0xc2cff1b4u; __builtin_memcpy(&thr, &tb2, 4);
+        if (x < thr) return 0.0f;
+    }
+    double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
+    uint64_t b0 = 0x40471547652b82feull, b1 = 0x3ebc6af84b912394ull;
+    uint64_t b2 = 0x3f2ebfce50fac4f3ull, b3 = 0x3f962e42ff0c52d6ull;
+    __builtin_memcpy(&c0, &b0, 8); __builtin_memcpy(&c1, &b1, 8);
+    __builtin_memcpy(&c2, &b2, 8); __builtin_memcpy(&c3, &b3, 8);
+    double d0 = c0 * (double)x;
+    double kd = hx_round_away(d0);
+    long long k = (long long)kd;
+    double r = d0 - kd;
+    uint64_t tb = T[(uint32_t)k & 31u] + ((uint64_t)k << 47);
+    double q = fma(c1, r, c2);
+    double r2 = r * r;
+    double p = fma(r, c3, 1.0);
+    q = fma(r2, q, p);
+    double sc;
+    __builtin_memcpy(&sc, &tb, 8);
+    return (float)(q * sc);
+}
+
+static float hx_logf_exact(float x) {
+    static const uint64_t TL[16] = {
+        0x3ff661ec79f8f3beull,0x3ff571ed4aaf883dull,0x3ff49539f0f010b0ull,0x3ff3c995b0b80385ull,
+        0x3ff30d190c8864a5ull,0x3ff25e227b0b8ea0ull,0x3ff1bb4a4a1a343full,0x3ff12358f08ae5baull,
+        0x3ff0953f419900a7ull,0x3ff0000000000000ull,0x3fee608cfd9a47acull,0x3feca4b31f026aa0ull,
+        0x3feb2036576afce6ull,0x3fe9c2d163a1aa2dull,0x3fe886e6037841edull,0x3fe767dcf5534862ull };
+    static const uint64_t TH[16] = {
+        0xbfd57bf7808caadeull,0xbfd2bef0a7c06ddbull,0xbfd01eae7f513a67ull,0xbfcb31d8a68224e9ull,
+        0xbfc6574f0ac07758ull,0xbfc1aa2bc79c8100ull,0xbfba4e76ce8c0e5eull,0xbfb1973c5a611cccull,
+        0xbfa252f438e10c1eull,0x0000000000000000ull,0x3faaa5aa5df25984ull,0x3fbc5e53aa362eb4ull,
+        0x3fc526e57720db08ull,0x3fcbc2860d224770ull,0x3fd1058bc8a07ee1ull,0x3fd4043057b6ee09ull };
+    uint32_t b;
+    __builtin_memcpy(&b, &x, 4);
+    if (b == 0x3f800000u) return 0.0f;
+    uint32_t w9 = b + 0xc0cd0000u;
+    uint32_t w10 = w9 & 0xff800000u;
+    uint32_t w11 = (w9 >> 19) & 0xfu;
+    double e = (double)((int32_t)w9 >> 23);
+    uint32_t w8 = b - w10;
+    float yf;
+    __builtin_memcpy(&yf, &w8, 4);
+    double y = (double)yf;
+    double lo, hi;
+    __builtin_memcpy(&lo, &TL[w11], 8);
+    __builtin_memcpy(&hi, &TH[w11], 8);
+    double ln2, c110, c118, c120;
+    uint64_t bl = 0x3fe62e42fefa39efull, b110 = 0xbfd00ea348b88334ull;
+    uint64_t b118 = 0x3fd5575b0be00b6aull, b120 = 0xbfdffffef20a4123ull;
+    __builtin_memcpy(&ln2, &bl, 8); __builtin_memcpy(&c110, &b110, 8);
+    __builtin_memcpy(&c118, &b118, 8); __builtin_memcpy(&c120, &b120, 8);
+    double u = fma(lo, y, -1.0);
+    double d1 = fma(ln2, e, hi);
+    double d2 = fma(c118, u, c120);
+    double u2 = u * u;
+    double d0 = d1 + u;
+    d2 = fma(c110, u2, d2);
+    d0 = fma(u2, d2, d0);
+    return (float)d0;
+}
+#pragma clang fp contract(off)
+static float hx_silu_exact(float x) { return x / (1.0f + hx_expf_exact(-x)); }
+static float hx_sigmoid_exact(float x) { return 1.0f / (1.0f + hx_expf_exact(-x)); }
+static void hx_hc_combine_exact(const float* __restrict xn, const float* __restrict g,
+                                float* __restrict mix, uint32_t dm, uint32_t hc, float inv) {
+    for (uint32_t c = 0; c < dm; ++c) {
+        float acc = 0.0f;
+        for (uint32_t s = 0; s < hc; ++s) {
+            float sig = hx_sigmoid_exact(g[s * dm + c]);
+            float prod = xn[s * dm + c] * sig;
+            acc = acc + prod;
+        }
+        mix[c] = acc * inv;
+    }
+}
+#pragma clang fp contract(on)
+
 // Exact f32 dot for the small row-count Q4_K tensors (HC inject vectors):
 // row-major GGUF blocks, f32 accumulation order identical to the host
 // reference (row_dot in src/quant.rs), so batching it with the HC down
@@ -627,6 +734,154 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, c
     free(q);
     return ok ? AEE_SUCCESS : AEE_EFAILED;
 }
+
+// ---- Exact GDN/SSM layer on DSP (opt-in HEXORA_GDN_EXACT) ------------------
+// Weights and states live in DSP heap across calls; all scalar arithmetic
+// follows the host reference order with fp-contract off and table-exact
+// exp/log, so outputs match the CPU reference bit for bit.
+typedef struct {
+    int inited;
+    uint32_t dc, cc, ds, nv, nkh, kd, inner;
+    float* conv_w;
+    float* norm_w;
+    float* conv_st;
+    float* ssm_st;
+} HxSsmLayer;
+static HxSsmLayer g_ssm[64];
+static float* g_ssm_att;
+static float* g_ssm_conv;
+
+#pragma clang fp contract(off)
+static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t bsize) {
+    if (sub == 2u) {
+        for (int l = 0; l < 64; ++l) {
+            HxSsmLayer* L = &g_ssm[l];
+            if (!L->inited) continue;
+            memset(L->conv_st, 0, (size_t)(L->dc - 1u) * L->cc * 4u);
+            memset(L->ssm_st, 0, (size_t)L->nv * L->ds * L->ds * 4u);
+        }
+        return 1;
+    }
+    if (layer >= 64u || !bp || bsize < 64u) return 0;
+    uint32_t h[16];
+    __builtin_memcpy(h, bp, 64);
+    HxSsmLayer* L = &g_ssm[layer];
+    if (sub == 0u) {
+        uint32_t dc = h[0], cc = h[1], ds = h[2], nv = h[3], nkh = h[4], inner = h[14];
+        if (dc < 1u || dc > 8u || cc < 1u || cc > 16384u || ds < 1u || ds > 512u ||
+            nv < 1u || nv > 128u || nkh < 1u || nkh > 64u || inner < 1u || inner > 16384u ||
+            cc != 2u * nkh * ds + inner) return 0;
+        uint64_t cw_bytes = (uint64_t)dc * cc * 4u;
+        if (64u + cw_bytes + (uint64_t)ds * 4u > bsize) return 0;
+        if (L->inited) {
+            free(L->conv_w); free(L->norm_w); free(L->conv_st); free(L->ssm_st);
+            memset(L, 0, sizeof(*L));
+        }
+        L->dc = dc; L->cc = cc; L->ds = ds; L->nv = nv; L->nkh = nkh; L->kd = nkh * ds; L->inner = inner;
+        L->conv_w = (float*)malloc((size_t)cw_bytes);
+        L->norm_w = (float*)malloc((size_t)ds * 4u);
+        L->conv_st = (float*)malloc((size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
+        L->ssm_st = (float*)malloc((size_t)nv * ds * ds * 4u);
+        if (!L->conv_w || !L->norm_w || !L->conv_st || !L->ssm_st) {
+            free(L->conv_w); free(L->norm_w); free(L->conv_st); free(L->ssm_st);
+            memset(L, 0, sizeof(*L));
+            return 0;
+        }
+        __builtin_memcpy(L->conv_w, bp + 64u, (size_t)cw_bytes);
+        __builtin_memcpy(L->norm_w, bp + 64u + cw_bytes, (size_t)ds * 4u);
+        memset(L->conv_st, 0, (size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
+        memset(L->ssm_st, 0, (size_t)nv * ds * ds * 4u);
+        if (!g_ssm_att) g_ssm_att = (float*)malloc(16384u * 4u);
+        if (!g_ssm_conv) g_ssm_conv = (float*)malloc(16384u * 4u);
+        if (!g_ssm_att || !g_ssm_conv) return 0;
+        L->inited = 1;
+        return 1;
+    }
+    if (sub != 1u || !L->inited) return 0;
+    uint32_t dc = L->dc, cc = L->cc, ds = L->ds, nv = L->nv, nkh = L->nkh, kd = L->kd, inner = L->inner;
+    uint32_t mixed_off = h[6], z_off = h[7], beta_off = h[8], alpha_off = h[9];
+    uint32_t y_off = h[10], slot = h[11], dkind = h[12], eps_bits = h[13], inner_h = h[14], embd = h[15];
+    if (inner_h != inner || embd < 1u || embd > 16384u) return 0;
+    if ((uint64_t)mixed_off + (uint64_t)cc * 4u > bsize ||
+        (uint64_t)z_off + (uint64_t)inner * 4u > bsize ||
+        (uint64_t)beta_off + (uint64_t)nv * 4u > bsize ||
+        (uint64_t)alpha_off + (uint64_t)nv * 4u > bsize ||
+        (uint64_t)y_off + (uint64_t)embd * 4u > bsize) return 0;
+    const float* mixed = (const float*)(bp + mixed_off);
+    const float* z = (const float*)(bp + z_off);
+    const float* beta_in = (const float*)(bp + beta_off);
+    const float* alpha_in = (const float*)(bp + alpha_off);
+    float eps; __builtin_memcpy(&eps, &eps_bits, 4);
+    float* conv_out = g_ssm_conv;
+    float* att = g_ssm_att;
+    uint32_t keep = dc - 1u;
+    for (uint32_t c = 0; c < cc; ++c) {
+        const float* wrow = L->conv_w + (size_t)c * dc;
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < keep; ++r) acc = acc + L->conv_st[(size_t)r * cc + c] * wrow[r];
+        acc = acc + mixed[c] * wrow[keep];
+        conv_out[c] = hx_silu_exact(acc);
+    }
+    if (keep > 0u) {
+        if (keep > 1u) __builtin_memmove(L->conv_st, L->conv_st + cc, (size_t)(keep - 1u) * cc * 4u);
+        __builtin_memcpy(L->conv_st + (size_t)(keep - 1u) * cc, mixed, (size_t)cc * 4u);
+    }
+    for (uint32_t head = 0; head < nkh; ++head) {
+        for (uint32_t block = 0; block < 2u; ++block) {
+            uint32_t off = block * kd + head * ds;
+            double ss = 0.0;
+            for (uint32_t i = 0; i < ds; ++i) {
+                double v = (double)conv_out[off + i];
+                ss = ss + v * v;
+            }
+            float inv = 1.0f / sqrtf((float)ss + eps);
+            for (uint32_t i = 0; i < ds; ++i) conv_out[off + i] = conv_out[off + i] * inv;
+        }
+    }
+    float q_scale = 1.0f / sqrtf((float)ds);
+    for (uint32_t vh = 0; vh < nv; ++vh) {
+        uint32_t kh = vh % nkh;
+        const float* q = conv_out + kh * ds;
+        const float* k = conv_out + kd + kh * ds;
+        const float* v = conv_out + 2u * kd + vh * ds;
+        float* rowbase = L->ssm_st + (size_t)vh * ds * ds;
+        float* o = att + (size_t)vh * ds;
+        float alpha = alpha_in[vh], beta = beta_in[vh];
+        for (uint32_t j = 0; j < ds; ++j) {
+            float* row = rowbase + (size_t)j * ds;
+            float sk = 0.0f;
+            for (uint32_t p = 0; p < ds; ++p) {
+                row[p] = row[p] * alpha;
+                sk = sk + row[p] * k[p];
+            }
+            float d = (v[j] - sk) * beta;
+            float so = 0.0f;
+            for (uint32_t p = 0; p < ds; ++p) {
+                row[p] = row[p] + d * k[p];
+                so = so + row[p] * q[p];
+            }
+            o[j] = so * q_scale;
+        }
+        double sum = 0.0;
+        for (uint32_t i = 0; i < ds; ++i) {
+            double t = (double)o[i];
+            sum = sum + t * t;
+        }
+        double mean = sum / (double)ds;
+        float rinv = 1.0f / sqrtf((float)mean + eps);
+        uint32_t zoff = vh * ds;
+        for (uint32_t i = 0; i < ds; ++i) {
+            float sig = hx_sigmoid_exact(z[zoff + i]);
+            float t1 = o[i] * rinv;
+            float t2 = t1 * L->norm_w[i];
+            o[i] = t2 * sig;
+        }
+    }
+    AEEResult r = hexora_npu_dense_matvec(0, slot, att, (int)inner, (float*)(bp + y_off),
+        (int)embd, embd, inner, dkind);
+    return r == AEE_SUCCESS;
+}
+#pragma clang fp contract(on)
 
 AEEResult __QAIC_IMPL(hexora_npu_dense_ffn)(remote_handle64 h, uint32 slot, const float* x, int xLen,
                                             float* y, int yLen, uint32 embd, uint32 ff) {
@@ -874,22 +1129,14 @@ static void hex_queue_worker(void* arg) {
                                 float inv = 1.0f / (float)hc;
                                 for (uint32_t j = 0; j < low; ++j) {
                                     float v = hx_lo[j] * inv;
-                                    hx_lo[j] = v / (1.0f + expf(-v));
+                                    hx_lo[j] = hx_silu_exact(v);
                                 }
                                 r = hexora_npu_dense_matvec(0, uslot, hx_lo, (int)low, hx_g,
                                     (int)d, (uint32_t)d, low, uk);
                             }
                             if (r == AEE_SUCCESS) {
                                 float inv = 1.0f / (float)hc;
-                                for (uint32_t c = 0; c < dm; ++c) {
-                                    float acc = 0.0f;
-                                    for (uint32_t s = 0; s < hc; ++s) {
-                                        float gv = hx_g[s * dm + c];
-                                        float sig = 1.0f / (1.0f + expf(-gv));
-                                        acc += xn[s * dm + c] * sig;
-                                    }
-                                    mix[c] = acc * inv;
-                                }
+                                hx_hc_combine_exact(xn, hx_g, mix, dm, hc, inv);
                                 status = 1u;
                             }
                         }
@@ -931,6 +1178,10 @@ static void hex_queue_worker(void* arg) {
                         }
                         status = allok ? 1u : 0u;
                     }
+                } else if (op == 6u) { // GDN/SSM exact layer op: a=layer, b=subcmd
+                    if (bp && a < 64u) {
+                        status = hx_ssm_op(a, b, bp, buf.size) ? 1u : 0u;
+                    }
                 } else if (op == 9u) { // math probe: n floats -> 4 outputs each
                     const uint32_t xoff = 128u, yoff = 65664u;
                     if (a >= 1u && a <= 4096u &&
@@ -940,10 +1191,10 @@ static void hex_queue_worker(void* arg) {
                         float* out = (float*)(bp + yoff);
                         for (uint32_t i = 0; i < a; ++i) {
                             float x = in[i];
-                            out[4u * i + 0u] = expf(x);
-                            out[4u * i + 1u] = (x > 0.0f) ? logf(x) : 0.0f;
-                            out[4u * i + 2u] = 1.0f / (1.0f + expf(-x));
-                            out[4u * i + 3u] = x / (1.0f + expf(-x));
+                            out[4u * i + 0u] = hx_expf_exact(x);
+                            out[4u * i + 1u] = (x > 0.0f) ? hx_logf_exact(x) : 0.0f;
+                            out[4u * i + 2u] = 1.0f / (1.0f + hx_expf_exact(-x));
+                            out[4u * i + 3u] = x / (1.0f + hx_expf_exact(-x));
                         }
                         status = 1u;
                     }

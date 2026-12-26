@@ -5,6 +5,15 @@
 
 use crate::qweights::WeightStore;
 use crate::qwen4::Qwen4Config;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static INIT_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Reset DSP-side GDN states (called by Model::reset).
+pub fn gdn_reset() {
+    INIT_MASK.store(0, Ordering::Relaxed);
+    let _ = crate::npu::gdn_reset();
+}
 
 fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
@@ -119,6 +128,29 @@ pub fn ssm_step(
         let al = alpha_logits[h] + dt_bias[h];
         let sp = if al > 20.0 { al } else { (1.0 + al.exp()).ln() };
         alpha[h] = (sp * a[h]).exp();
+    }
+    // Opt-in exact GDN/SSM layer on DSP (table-exact exp/log, state resident
+    // in DSP heap). Off by default; bit-identical to the host reference.
+    if crate::npu::env_flag("HEXORA_GDN_EXACT", false) && crate::npu::available() {
+        let bit = 1u64 << layer;
+        if INIT_MASK.load(Ordering::Relaxed) & bit == 0 {
+            let cw = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
+            let nw = ws.tensor_f32(&format!("{p}.ssm_norm.weight"))?;
+            if cw.len() == dc * cc && nw.len() == ds
+                && crate::npu::gdn_init(layer, dc, cc, ds, nv, nkh, inner, &cw, &nw) {
+                INIT_MASK.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        if INIT_MASK.load(Ordering::Relaxed) & bit != 0 {
+            let handle = ws.dense_handle(&format!("{p}.ssm_out.weight"))
+                .ok_or_else(|| "HEXORA_GDN_EXACT: ssm_out handle indisponible".to_string())?;
+            let mut out = vec![0.0f32; e];
+            if crate::npu::gdn_step(layer, &mixed, cc, &z, inner, &beta, &alpha, nv,
+                                    cfg.rms_eps, handle, &mut out, e) {
+                return Ok(out);
+            }
+            return Err("HEXORA_GDN_EXACT: DSP step failed".into());
+        }
     }
     let conv_w = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
     // GGUF dims [taps, channels] -> flat [channel][tap]

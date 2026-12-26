@@ -499,6 +499,68 @@ int hexora_client_hc_mix(int down_h, int up_h, const float* xn, int dm, int hc, 
     return 0;
 }
 
+int hexora_client_gdn_init(int layer, int dc, int cc, int ds, int nv, int nkh, int inner,
+                           const float* conv_w, const float* norm_w) {
+    if (layer < 0 || layer >= 64 || dc < 1 || cc < 1 || ds < 1 || nv < 1 || nkh < 1 || inner < 1 ||
+        !conv_w || !norm_w) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) return -2;
+    uint64_t cw_bytes = (uint64_t)dc * (uint64_t)cc * 4u;
+    uint64_t need = 64u + cw_bytes + (uint64_t)ds * 4u;
+    if (need > HEX_DQ_BYTES) return -3;
+    uint8_t* buf = (uint8_t*)g_dqbuf;
+    memset(buf, 0, 64);
+    uint32_t h[16] = {0};
+    h[0] = (uint32_t)dc; h[1] = (uint32_t)cc; h[2] = (uint32_t)ds;
+    h[3] = (uint32_t)nv; h[4] = (uint32_t)nkh; h[14] = (uint32_t)inner;
+    memcpy(buf, h, 64);
+    memcpy(buf + 64u, conv_w, (size_t)cw_bytes);
+    memcpy(buf + 64u + cw_bytes, norm_w, (size_t)ds * 4u);
+    uint8_t rsp[192];
+    if (dq_call(6u, (uint32_t)layer, 0u, 0u, 0u, (uint32_t)need, rsp) != 0) return -4;
+    return 0;
+}
+
+int hexora_client_gdn_step(int layer, const float* mixed, int cc, const float* z, int inner,
+                           const float* beta, const float* alpha, int nv, float eps,
+                           int ssm_out_handle, float* out, int embd) {
+    if (layer < 0 || layer >= 64 || !mixed || !z || !beta || !alpha || !out) return -1;
+    if (ssm_out_handle < 0 || ssm_out_handle >= HEX_DENSE_MAX || g_dense[ssm_out_handle].used != 1) return -2;
+    const DenseEnt* e = &g_dense[ssm_out_handle];
+    if (e->cols != inner || e->rows != embd) return -3;
+    if (g_h == 0 && hexora_client_open() != 0) return -4;
+    uint64_t mixed_off = 64u;
+    uint64_t z_off = (mixed_off + (uint64_t)cc * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t beta_off = (z_off + (uint64_t)inner * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t alpha_off = (beta_off + (uint64_t)nv * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t y_off = (alpha_off + (uint64_t)nv * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t need = y_off + (uint64_t)embd * 4u;
+    if (need > HEX_DQ_BYTES) return -5;
+    uint8_t* buf = (uint8_t*)g_dqbuf;
+    uint32_t h[16] = {0};
+    h[6] = (uint32_t)mixed_off; h[7] = (uint32_t)z_off; h[8] = (uint32_t)beta_off;
+    h[9] = (uint32_t)alpha_off; h[10] = (uint32_t)y_off;
+    h[11] = (uint32_t)e->dsp_slot; h[12] = (uint32_t)e->kind;
+    memcpy(&h[13], &eps, 4);
+    h[14] = (uint32_t)inner; h[15] = (uint32_t)embd;
+    memcpy(buf, h, 64);
+    memcpy(buf + mixed_off, mixed, (size_t)cc * 4u);
+    memcpy(buf + z_off, z, (size_t)inner * 4u);
+    memcpy(buf + beta_off, beta, (size_t)nv * 4u);
+    memcpy(buf + alpha_off, alpha, (size_t)nv * 4u);
+    uint8_t rsp[192];
+    if (dq_call(6u, (uint32_t)layer, 1u, 0u, 0u, (uint32_t)need, rsp) != 0) return -6;
+    memcpy(out, buf + y_off, (size_t)embd * 4u);
+    return 0;
+}
+
+int hexora_client_gdn_reset(void) {
+    if (g_h == 0 && hexora_client_open() != 0) return -1;
+    memset(g_dqbuf, 0, 64);
+    uint8_t rsp[192];
+    if (dq_call(6u, 0u, 2u, 0u, 0u, 512u, rsp) != 0) return -2;
+    return 0;
+}
+
 int hexora_client_math_probe(const float* in, int n, float* out) {
     if (!in || !out || n < 1 || n > 4096) return -1;
     if (g_h == 0 && hexora_client_open() != 0) return -2;
