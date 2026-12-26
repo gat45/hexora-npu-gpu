@@ -94,15 +94,15 @@ pub fn ssm_step(
     if st.cc != cc || st.ds != ds || st.nv != nv { return Err("ssm state shape mismatch".into()); }
     let p = format!("blk.{layer}");
 
-    let [mixed, z] = ws.projections([
+    let [mixed, z, beta_logits, alpha_logits] = ws.projections([
         format!("{p}.attn_qkv.weight"),
         format!("{p}.attn_gate.weight"),
+        format!("{p}.ssm_beta.weight"),
+        format!("{p}.ssm_alpha.weight"),
     ],xn)?;
     if mixed.len() != cc || z.len() != inner {
         return Err(format!("ssm projections {} / {} != {cc} / {inner}", mixed.len(), z.len()));
     }
-    let beta_logits = ws.matvec(&format!("{p}.ssm_beta.weight"), xn)?;
-    let alpha_logits = ws.matvec(&format!("{p}.ssm_alpha.weight"), xn)?;
     if beta_logits.len() != nv || alpha_logits.len() != nv {
         return Err(format!("ssm alpha/beta {} / {} != {nv}", alpha_logits.len(), beta_logits.len()));
     }

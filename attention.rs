@@ -142,14 +142,14 @@ pub fn attn_step(
     let p = format!("blk.{layer}");
     // 0. QSA indexer raw key (computed from the same block input as q/k/v)
     if st.idx_dim != cfg.indexer_key_length { return Err("indexer dim mismatch".into()); }
-    let idx_k_raw = ws.matvec(&format!("{p}.indexer.k_proj.weight"), xn)?;
-    if idx_k_raw.len() != st.idx_dim { return Err(format!("indexer k_proj out {} != {}", idx_k_raw.len(), st.idx_dim)); }
-    st.idx_k[pos * st.idx_dim..(pos + 1) * st.idx_dim].copy_from_slice(&idx_k_raw);
-    let [qfull, kraw, vraw] = ws.projections([
+    let [idx_k_raw, qfull, kraw, vraw] = ws.projections([
+        format!("{p}.indexer.k_proj.weight"),
         format!("{p}.attn_q.weight"),
         format!("{p}.attn_k.weight"),
         format!("{p}.attn_v.weight"),
     ],xn)?;
+    if idx_k_raw.len() != st.idx_dim { return Err(format!("indexer k_proj out {} != {}", idx_k_raw.len(), st.idx_dim)); }
+    st.idx_k[pos * st.idx_dim..(pos + 1) * st.idx_dim].copy_from_slice(&idx_k_raw);
     if qfull.len() != 2 * nh * hd { return Err(format!("attn_q out {} != {}", qfull.len(), 2 * nh * hd)); }
     let q_norm = ws.tensor_f32(&format!("{p}.attn_q_norm.weight"))?;
     let k_norm = ws.tensor_f32(&format!("{p}.attn_k_norm.weight"))?;

@@ -67,7 +67,7 @@ impl WeightStore {
             if t.dims.len()!=2 || t.dims[0]!=cols as u64 || Self::protected(name,cols) ||
                 !matches!(t.ty,crate::quant::GGML_TYPE_Q4_0|crate::quant::GGML_TYPE_Q4_K|crate::quant::GGML_TYPE_Q6_K) {return None;}
             let rows=usize::try_from(t.dims[1]).ok()?;
-            if rows<32 || rows.checked_mul(cols)?<65536 {return None;}
+            if rows==0 {return None;}
             let bytes=usize::try_from(row_bytes(t.ty,cols as u64)?).ok()?.checked_mul(rows)?;
             let data=self.tensor_bytes(name).ok()?.get(..bytes)?;
             sizes[i]=rows;
