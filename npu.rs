@@ -8,6 +8,17 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static DMA_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BATCH_ERRORS: AtomicU64 = AtomicU64::new(0);
+static PROTECTED: AtomicU64 = AtomicU64::new(0);
+pub fn batch_stats()->(u64,u64,u64,u64) {
+    (BATCHES.load(Ordering::Relaxed),DMA_BATCHES.load(Ordering::Relaxed),
+     BATCH_ERRORS.load(Ordering::Relaxed),PROTECTED.load(Ordering::Relaxed))
+}
+pub fn flag(name:&str)->bool { std::env::var(name).as_deref()==Ok("1") }
+pub fn note_sensitive(){PROTECTED.fetch_add(1,Ordering::Relaxed);}
+pub fn note_batch_error(){BATCH_ERRORS.fetch_add(1,Ordering::Relaxed);}
 static GROUPS: AtomicU64 = AtomicU64::new(0);
 static GROUP_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub fn group_stats() -> (u64,u64) {
@@ -66,7 +77,8 @@ mod imp {
     type ExpFileFn = unsafe extern "C" fn(*const c_char, i64, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
 
     type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
-    struct Client { group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
+    type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
+    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -103,10 +115,22 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
+            Some(Client { batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
         }).as_ref()
     }
 
+    pub fn batch(handles:&[i32], x:&[f32], total:usize, dma:bool)->Option<Vec<f32>> {
+        let f=init()?.batch?;
+        if !(2..=8).contains(&handles.len()) || total>i32::MAX as usize || x.len()>i32::MAX as usize {return None;}
+        let mut out=vec![0.0f32;total];
+        let _lock=LOCK.lock().ok()?;
+        let rc=unsafe {f(handles.as_ptr(),handles.len() as i32,x.as_ptr(),x.len() as i32,out.as_mut_ptr(),total as i32,dma as i32)};
+        if rc!=0 || !out.iter().all(|v|v.is_finite()) {return None;}
+        DENSE_CALLS.fetch_add(1,Ordering::Relaxed);
+        BATCHES.fetch_add(1,Ordering::Relaxed);
+        if dma {DMA_BATCHES.fetch_add(1,Ordering::Relaxed);}
+        Some(out)
+    }
     pub fn group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
         let f=init()?.group?;
         let path=CString::new(path).ok()?;
@@ -216,6 +240,7 @@ mod imp {
 #[cfg(not(target_os = "android"))]
 mod imp {
     pub fn available() -> bool { false }
+    pub fn batch(_: &[i32],_: &[f32],_: usize,_: bool)->Option<Vec<f32>>{None}
     pub fn group(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize)->Option<Vec<f32>> {None}
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
         Err("NPU backend uniquement sur Android".into())
@@ -240,3 +265,5 @@ pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usi
     if v.is_none() { GROUP_ERRORS.fetch_add(1,Ordering::Relaxed); }
     v
 }
+
+pub use imp::batch;

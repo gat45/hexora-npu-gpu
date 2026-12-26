@@ -597,3 +597,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
 #define HX_GROUP_SYNC() __asm__ volatile("syncht" ::: "memory")
 #include "hexora_group_dsp.h"
 #endif
+
+#ifdef HX_DENSE_BATCH
+#include "hexora_dense_batch.h"
+#endif

@@ -2,7 +2,7 @@ name: q4-adaptive
 on:
   pull_request:
   push:
-    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision", "feat/hexora-banks-v81"]
+    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision", "feat/hexora-banks-v81", "feat/dense-dma-oracle"]
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -26,3 +26,9 @@ jobs:
       - run: python3 tests/fexp_host_mock.py
       - run: python3 tests/bank_test.py
       - run: cc -O2 -Wall -Wextra -Werror -fsanitize=undefined tests/group_host.c -lm -o /tmp/bank_test && /tmp/bank_test
+      - run: python3 tests/oracle_test.py
+      - run: |
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -I npu tests/dense_pipeline.c -o /tmp/pipe
+          /tmp/pipe
+          cc -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -I npu tests/q8_isolation.c -lm -o /tmp/iso
+          /tmp/iso
