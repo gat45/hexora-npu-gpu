@@ -129,7 +129,7 @@ fn main() {
         if ids.is_empty() { eprintln!("QWEN4_EMPTY_PROMPT"); std::process::exit(1); }
         println!("QWEN4_PROMPT_IDS {:?}", ids);
         if ids.len().saturating_add(max_new) > ctx { eprintln!("prompt + generation exceeds --ctx"); std::process::exit(1); }
-        let audit=logits_dir.is_some() || ["HEXORA_BATCH_CHECK","HEXORA_NPU_DENSE_CHECK","HEXORA_NPU_EXPERT_CHECK","HEXORA_PROF"].iter().any(|k|moteur::npu::flag(k)) || std::env::var_os("HEXORA_EXPERT_TRACE").is_some();
+        let audit=logits_dir.is_some() || ["HEXORA_FEXP_PROFILE","HEXORA_BATCH_CHECK","HEXORA_NPU_DENSE_CHECK","HEXORA_NPU_EXPERT_CHECK","HEXORA_PROF"].iter().any(|k|moteur::npu::flag(k)) || std::env::var_os("HEXORA_EXPERT_TRACE").is_some();
         println!("HX_MODE audit={audit} batch={} dma={} vocab={} temperature={temperature} max_new={max_new}",moteur::npu::flag("HEXORA_DENSE_BATCH"),moteur::npu::flag("HEXORA_DMA"),m.cfg.n_vocab);
         let tp = Instant::now();
         let mut logits = Vec::new();

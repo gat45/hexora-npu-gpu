@@ -1,7 +1,5 @@
 // Hexora NPU client: minimal C ABI loaded by the Rust engine (src/npu.rs).
-// Opens our unsigned-PD skeleton once, keeps host-prepadded 640-byte tiles in
-// DSP slab slots (LRU) so repeated experts skip the 1.77 MB FastRPC weight copy,
-// and falls back to the direct tiled_ffn path if slab allocation is refused.
+// Routed experts stay in the compact 576-byte layout through all host paths.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,22 +15,8 @@
 #define HEX_RPCMEM_HEAP 25
 #define HEX_RPCMEM_FLAGS 1
 
-#define HEX_CACHE 16
-typedef struct {
-    int valid;
-    const void *key;
-    int wlen;
-    int embd;
-    int ff;
-    int slot;
-    uint64_t stamp;
-} CacheEnt;
-
 static remote_handle64 g_h = 0;
 static int g_open_rc = -1;
-static CacheEnt g_cache[HEX_CACHE];
-static uint64_t g_clock = 0;
-static int g_slab_ok = -1; // -1 unknown, 0 refused (use direct path), 1 ok
 static int g_domain = 3;
 
 int hexora_client_open(void) {
@@ -82,81 +66,6 @@ int hexora_client_is_open(void) { return g_h != 0 ? 1 : 0; }
 int hexora_client_open_rc(void) { return g_open_rc; }
 
 static void dense_flush_range(void* p, size_t n);
-
-#define HEX_EXP_POOL 256
-typedef struct {
-    void* base;
-    int fd;
-    uint64_t size;
-    uint32_t dsp_slot;
-    const void* key;
-    int wlen;
-    int embd;
-    int ff;
-    uint64_t stamp;
-    int used;
-} ExpEnt;
-static ExpEnt g_exp[HEX_EXP_POOL];
-static uint64_t g_exp_clock = 0;
-
-static int exp_pool_ffn(const void* w, int wlen, const float* x, int embd, int ff, float* y) {
-    uint32_t bpt = (uint32_t)(embd / 32) * (uint32_t)(ff / 32);
-    uint32_t ntiles = 3u * bpt;
-    uint64_t need = (uint64_t)ntiles * 640u + 128u;
-    if (wlen < (int)((uint64_t)ntiles * 576u)) return -1;
-    for (int i = 0; i < HEX_EXP_POOL; ++i) {
-        ExpEnt* e = &g_exp[i];
-        if (e->used && e->key == w && e->wlen == wlen && e->embd == embd && e->ff == ff) {
-            e->stamp = ++g_exp_clock;
-            return (int)hexora_npu_dense_ffn(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
-        }
-    }
-    int pick = -1; uint64_t oldest = ~0ull;
-    for (int i = 0; i < HEX_EXP_POOL; ++i) {
-        ExpEnt* e = &g_exp[i];
-        if (!e->used) { pick = i; break; }
-        if (e->stamp < oldest) { oldest = e->stamp; pick = i; }
-    }
-    ExpEnt* e = &g_exp[pick];
-    if (e->used) {
-        (void)hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size);
-        (void)fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size);
-        rpcmem_free(e->base);
-        e->used = 0; e->base = 0;
-    }
-    if (!e->base) {
-        uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
-        void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
-        if (!base) return -2;
-        int fd = rpcmem_to_fd(base);
-        if (fd < 0) { rpcmem_free(base); return -3; }
-        if (fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED) != 0) { rpcmem_free(base); return -4; }
-        uint32_t slot = 0;
-        if (hexora_npu_dense_map(g_h, fd, alloc, &slot) != 0) { fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -5; }
-        e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
-    }
-    const uint8_t* src = (const uint8_t*)w;
-    uint8_t* dst = (uint8_t*)e->base;
-    for (uint32_t i = 0; i < ntiles; ++i) {
-        memcpy(dst + (size_t)i * 640u, src + (size_t)i * 576u, 576u);
-        memset(dst + (size_t)i * 640u + 576u, 0, 64u);
-    }
-    dense_flush_range(e->base, (size_t)ntiles * 640u);
-    e->key = w; e->wlen = wlen; e->embd = embd; e->ff = ff; e->stamp = ++g_exp_clock;
-    int rc = (int)hexora_npu_dense_ffn(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
-    return rc == 0 ? 0 : -6;
-}
-
-int hexora_client_ffn(const void* w, int wlen, const float* x, int embd, int ff, float* y) {
-    if (g_h == 0 && hexora_client_open() != 0) return -1;
-    if (embd > 0 && ff > 0 && (embd & 31) == 0 && (ff & 31) == 0) {
-        int rc = exp_pool_ffn(w, wlen, x, embd, ff, y);
-        if (rc == 0) return 0;
-    }
-    int rc = (int)hexora_npu_tiled_ffn(g_h, (const uint8*)w, wlen, x, embd, y, embd,
-                                       (uint32)embd, (uint32)ff);
-    return rc == 0 ? 0 : rc;
-}
 
 // ---------------------------------------------------------------------------
 // Dense NPU tensor path (hexora-dense): host tiles a GGUF quantized tensor
@@ -450,7 +359,9 @@ static int fexp_retire(FEnt* e) {
     memset(e,0,sizeof(*e));
     return 1;
 }
+static FEnt compact_staging;
 static void fexp_release_all(void) {
+    if (!fexp_retire(&compact_staging)) fprintf(stderr,"HEXORA: staging unmap failed\n");
 #ifdef HX_GROUP_RPC
     hx_reset_plan();
 #endif
@@ -479,6 +390,35 @@ static int fexp_read(const char* path, void* base, int bytes, long long off) {
     ssize_t r = pread(fd, base, (size_t)bytes, (off_t)off);
     close(fd);
     return r == (ssize_t)bytes ? 0 : -2;
+}
+
+static int compact_map(FEnt* e,uint64_t need) {
+    uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
+    void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
+    if (!base) return -3;
+    int fd = rpcmem_to_fd(base);
+    if (fd < 0) { rpcmem_free(base); return -4; }
+    if (fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED) != 0) { rpcmem_free(base); return -5; }
+    uint32_t slot = 0;
+    if (hexora_npu_dense_map_nc(g_h, fd, alloc, &slot) != 0) { fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -6; }
+    e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
+    return 0;
+}
+
+// A pointer is not a cache key. Even mmap can reuse the same address.
+int hexora_client_ffn(const void* w,int wlen,const float* x,int embd,int ff,float* y) {
+    if (!w || !x || !y || wlen<=0 || embd<=0 || ff<=0 || (embd&31) || (ff&31))
+        return -2;
+    uint64_t tiles=(uint64_t)(embd/32)*(ff/32);
+    if (tiles>INT_MAX/1728u || tiles*1728u!=(uint64_t)wlen) return -2;
+    if (!g_h && hexora_client_open()) return -1;
+    FEnt* e=&compact_staging;
+    if (!fexp_retire(e)) return -8;
+    int rc=compact_map(e,(uint64_t)wlen+4096u);
+    if (rc) return rc;
+    memcpy(e->base,w,(size_t)wlen);
+    dense_flush_range(e->base,(size_t)wlen);
+    return hexora_npu_dense_ffn576(g_h,e->dsp_slot,x,embd,y,embd,(uint32_t)embd,(uint32_t)ff);
 }
 
 int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
@@ -510,17 +450,8 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     ++fexp_misses;
     FEnt* e = &g_fexp[pick];
     if (!fexp_retire(e)) return -8;
-    if (!e->base) {
-        uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
-        void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
-        if (!base) return -3;
-        int fd = rpcmem_to_fd(base);
-        if (fd < 0) { rpcmem_free(base); return -4; }
-        if (fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED) != 0) { rpcmem_free(base); return -5; }
-        uint32_t slot = 0;
-        if (hexora_npu_dense_map_nc(g_h, fd, alloc, &slot) != 0) { fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -6; }
-        e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
-    }
+    int rc_map=compact_map(e,need);
+    if (rc_map) return rc_map;
     if (fexp_read(path, e->base, bytes, off) != 0) {
         /* Mapping remains allocated; never mark it free while retaining base. */
         e->off = -1; e->bytes = 0;

@@ -25,6 +25,14 @@ static int hexora_npu_routed_group(int h,const uint32_t* slots,int n,const uint6
 suffix=r"""
 int main(void){
  char files[40][64]; float x[32]={0},y[256]={0}; unsigned char w[1728];
+ memset(w,13,sizeof w);
+ assert(!hexora_client_ffn(w,sizeof w,x,32,32,y) && y[0]==13);
+ assert(!memcmp(mapping[compact_staging.dsp_slot],w,sizeof w));
+ memset(w,90,sizeof w);
+ assert(!hexora_client_ffn(w,sizeof w,x,32,32,y) && y[0]==90);
+ assert(!memcmp(mapping[compact_staging.dsp_slot],w,sizeof w));
+ assert(hexora_client_ffn(w,sizeof w-1,x,32,32,y)==-2);
+ fexp_release_all();
  for(int l=0;l<40;l++){
     strcpy(files[l],"/tmp/hexora-bank-test-XXXXXX");
     int fd=mkstemp(files[l]);assert(fd>=0);
@@ -37,14 +45,15 @@ int main(void){
  setenv("HEXORA_BANK_MIB","3",1);
  setenv("HEXORA_BANK_PREFETCH","1",1);
  uint32_t ids[8];
- for(int mode=0;mode<4;mode++){
-    if(mode==3)setenv("HEXORA_BANK_MIB","2",1);
+ for(int mode=0;mode<7;mode++){
+    setenv("HEXORA_BANK_AHEAD",mode>=3 && mode!=5 && mode!=6?"1":"0",1);
+    if(mode>=3)setenv("HEXORA_BANK_MIB","2",1);
     uint64_t baseline=0; int original_calls=0;
     for(int pass=0;pass<2;pass++){
       next_slot=0;rpc_count=0;
-      setenv("HEXORA_FEXP_SLOTS",pass?"0":(mode==3?"256":"384"),1);
+      setenv("HEXORA_FEXP_SLOTS",pass?"0":(mode>=3?"256":"384"),1);
       for(int t=0;t<12;t++)for(int l=0;l<40;l++){
-        for(int r=0;r<8;r++) ids[r]=(mode==0 || mode==3)?r:mode==1?(r==0?8+t:r-1):(t*8+r)%64;
+        for(int r=0;r<8;r++) ids[r]=(mode==0 || mode==3 || mode==5)?r:mode==1?(r==0?8+t:r-1):(t*8+r)%64;
         if(pass)assert(!hexora_client_group(files[l],l,40,ids,8,sizeof w,x,32,32,y));
         else for(int r=0;r<8;r++){
           assert(!hexora_client_expert_file_ffn(files[l],ids[r]*sizeof w,sizeof w,x,32,32,y+r*32));
@@ -59,6 +68,12 @@ int main(void){
         assert(rpc_count==480 && hx_groups==480);
         printf("mode=%d LRU_bytes=%llu bank_bytes=%llu reduction=%.3f%% calls=3840->%d\n",
          mode,(unsigned long long)baseline,(unsigned long long)hx_read_bytes,100.0*(1.-(double)hx_read_bytes/baseline),rpc_count);
+        if(mode>=3){
+          assert(hx_read_bytes==(uint64_t)(mode==4 || mode==6?3840:1200)*sizeof w);
+          assert(hx_hints==(mode>=5?0:mode==4?242:882) && !hx_advice_errors);
+          assert(hx_hits_ahead==(mode==3?880:0));
+          printf("ahead=%llu matched=%llu\n",(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead);
+        }
         int total=rpc_count+2*next_slot;
         printf("including one DSP map and unmap per miss through teardown: %d -> %d (%.2f%% fewer)\n",original_calls,total,100.0*(1.-(double)total/original_calls));
         ids[0]=ids[1];assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
@@ -66,6 +81,7 @@ int main(void){
       }
       fexp_release_all();
       for(int i=0;i<1024;i++)assert(!mapping[i]);
+      for(int i=0;i<HX_HISTORY;i++)assert(!hx_recent[i].fd_plus_one);
     }
  }
  for(int l=0;l<40;l++)unlink(files[l]);
