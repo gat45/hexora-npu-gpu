@@ -2,7 +2,7 @@ name: q4-adaptive
 on:
   pull_request:
   push:
-    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision", "feat/hexora-banks-v81", "feat/dense-dma-oracle"]
+    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision", "feat/hexora-banks-v81", "feat/dense-dma-oracle", "feat/compact-expert-lookahead"]
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -32,3 +32,4 @@ jobs:
           /tmp/pipe
           cc -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -I npu tests/q8_isolation.c -lm -o /tmp/iso
           /tmp/iso
+      - run: cc -O3 -Wall -Wextra -Werror tests/compact_copy.c -o /tmp/hx-copy && /tmp/hx-copy
