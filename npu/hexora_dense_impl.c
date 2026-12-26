@@ -946,7 +946,7 @@ static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t b
         return 1;
     }
     if (!L->inited) return 0;
-    uint32_t dc = L->dc, cc = L->cc, inner = L->inner, nv = L->nv;
+    uint32_t cc = L->cc, inner = L->inner, nv = L->nv;
     float eps; __builtin_memcpy(&eps, &h[13], 4);
     if (sub == 1u) {
         uint32_t mixed_off = h[6], z_off = h[7], beta_off = h[8], alpha_off = h[9];
@@ -1004,6 +1004,197 @@ static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t b
             out_slot, out_kind, (float*)(bp + y_off), embd);
     }
     return 0;
+}
+
+// ---- Exact full-attention layer on DSP (opt-in HEXORA_ATTN_EXACT) ----------
+typedef struct {
+    int inited;
+    uint32_t nh, nkv, hd, vd, cap, len;
+    float* q_norm;
+    float* k_norm;
+    float* k;
+    float* v;
+} HxAttnLayer;
+static HxAttnLayer g_attn[64];
+static float* g_attn_proj;
+static float* g_attn_out;
+static float* g_attn_scores;
+static float* g_attn_qh;
+
+static void hx_rms_norm_w(float* x, const float* w, uint32_t n, float eps) {
+    double ss = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        double v = (double)x[i];
+        ss = ss + v * v;
+    }
+    uint32_t d = n ? n : 1u;
+    float mean = (float)(ss / (double)d);
+    float inv = 1.0f / sqrtf(mean + eps);
+    for (uint32_t i = 0; i < n; ++i) {
+        float t = x[i] * inv;
+        x[i] = t * w[i];
+    }
+}
+static void hx_rope(float* x, const float* cosv, const float* sinv, uint32_t nrot, uint32_t n) {
+    uint32_t nr = nrot < n ? nrot : n;
+    uint32_t half = nr >> 1;
+    for (uint32_t i = 0; i < half; ++i) {
+        float c = cosv[i], s = sinv[i];
+        float a = x[i], b = x[i + half];
+        float t1 = a * c; float t2 = b * s;
+        x[i] = t1 - t2;
+        float t3 = a * s; float t4 = b * c;
+        x[i + half] = t3 + t4;
+    }
+}
+
+static int hx_attn_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t bsize) {
+    if (sub == 2u) {
+        for (int l = 0; l < 64; ++l) if (g_attn[l].inited) g_attn[l].len = 0;
+        return 1;
+    }
+    if (layer >= 64u || !bp || bsize < 128u) return 0;
+    HxAttnLayer* L = &g_attn[layer];
+    uint32_t h[32];
+    __builtin_memcpy(h, bp, 128);
+    if (sub == 0u) {
+        uint32_t nh = h[0], nkv = h[1], hd = h[2], vd = h[3], cap = h[4];
+        if (nh < 1u || nh > 64u || nkv < 1u || nkv > 16u || hd < 1u || hd > 512u ||
+            vd < 1u || vd > 512u || cap < 1u || cap > 65536u) return 0;
+        if (128u + (uint64_t)(2u * hd) * 4u > bsize) return 0;
+        if (L->inited) {
+            free(L->q_norm); free(L->k_norm); free(L->k); free(L->v);
+            memset(L, 0, sizeof(*L));
+        }
+        L->nh = nh; L->nkv = nkv; L->hd = hd; L->vd = vd; L->cap = cap; L->len = 0;
+        L->q_norm = (float*)malloc((size_t)hd * 4u);
+        L->k_norm = (float*)malloc((size_t)hd * 4u);
+        uint64_t kcount = (uint64_t)nkv * cap * hd, vcount = (uint64_t)nkv * cap * vd;
+        if (kcount > 64ull * 1024ull * 1024ull || vcount > 64ull * 1024ull * 1024ull) return 0;
+        L->k = (float*)malloc((size_t)kcount * 4u);
+        L->v = (float*)malloc((size_t)vcount * 4u);
+        if (!L->q_norm || !L->k_norm || !L->k || !L->v) {
+            free(L->q_norm); free(L->k_norm); free(L->k); free(L->v);
+            memset(L, 0, sizeof(*L));
+            return 0;
+        }
+        __builtin_memcpy(L->q_norm, bp + 128u, (size_t)hd * 4u);
+        __builtin_memcpy(L->k_norm, bp + 128u + (size_t)hd * 4u, (size_t)hd * 4u);
+        memset(L->k, 0, (size_t)kcount * 4u);
+        memset(L->v, 0, (size_t)vcount * 4u);
+        if (!g_attn_proj) g_attn_proj = (float*)malloc(32768u * 4u);
+        if (!g_attn_out) g_attn_out = (float*)malloc(8192u * 4u);
+        if (!g_attn_scores) g_attn_scores = (float*)malloc(65536u * 4u);
+        if (!g_attn_qh) g_attn_qh = (float*)malloc(1024u * 4u);
+        if (!g_attn_proj || !g_attn_out || !g_attn_scores || !g_attn_qh) return 0;
+        L->inited = 1;
+        return 1;
+    }
+    if (sub != 1u || !L->inited) return 0;
+    uint32_t xn_off = h[0], y_off = h[1], embd = h[2], eps_bits = h[3];
+    uint32_t cos_off = h[4], sin_off = h[5], nrot = h[6];
+    uint32_t pos_h = h[7];
+    uint32_t q_slot = h[16], q_rows = h[17], q_kind = h[18];
+    uint32_t k_slot = h[19], k_rows = h[20], k_kind = h[21];
+    uint32_t v_slot = h[22], v_rows = h[23], v_kind = h[24];
+    uint32_t o_slot = h[25], o_rows = h[26], o_kind = h[27];
+    uint32_t nh = L->nh, nkv = L->nkv, hd = L->hd, vd = L->vd, cap = L->cap, len = L->len;
+    if (pos_h != len || len >= cap) return 0;
+    if (embd < 32u || (embd & 31u) || q_rows != 2u * nh * hd || k_rows != nkv * hd ||
+        v_rows != nkv * vd || o_rows != embd) return 0;
+    if (q_kind > 4u || k_kind > 4u || v_kind > 4u || o_kind > 4u) return 0;
+    if (nrot > hd) return 0;
+    uint32_t half = nrot >> 1;
+    if ((uint64_t)xn_off + (uint64_t)embd * 4u > bsize ||
+        (uint64_t)y_off + (uint64_t)embd * 4u > bsize ||
+        (uint64_t)cos_off + (uint64_t)half * 4u > bsize ||
+        (uint64_t)sin_off + (uint64_t)half * 4u > bsize) return 0;
+    uint32_t slots[4] = { q_slot, k_slot, v_slot, o_slot };
+    for (int i = 0; i < 4; ++i)
+        if (slots[i] >= HEXORA_NDENSE_MAP || !g_dense_va[slots[i]]) return 0;
+    uint32_t total = q_rows + k_rows + v_rows;
+    if (total > 32768u || nh * vd > 8192u || cap > 65536u || hd > 1024u) return 0;
+    uint32_t plan[9] = { q_slot, q_rows, q_kind, k_slot, k_rows, k_kind, v_slot, v_rows, v_kind };
+    AEEResult pr = hexora_npu_dense_batch(0, plan, 9, (const float*)(bp + xn_off), (int)embd,
+        g_attn_proj, (int)total, 1u);
+    if (pr != AEE_SUCCESS) return 0;
+    float eps; __builtin_memcpy(&eps, &eps_bits, 4);
+    const float* xn_unused = 0; (void)xn_unused;
+    const float* qfull = g_attn_proj;
+    const float* kraw = g_attn_proj + q_rows;
+    const float* vraw = g_attn_proj + q_rows + k_rows;
+    const float* cosv = (const float*)(bp + cos_off);
+    const float* sinv = (const float*)(bp + sin_off);
+    float* attn = g_attn_out;
+    // Normalize + RoPE k and append k/v for the current position.
+    for (uint32_t kh = 0; kh < nkv; ++kh) {
+        float* kb = g_attn_qh;
+        const float* src = kraw + kh * hd;
+        for (uint32_t i = 0; i < hd; ++i) kb[i] = src[i];
+        hx_rms_norm_w(kb, L->k_norm, hd, eps);
+        hx_rope(kb, cosv, sinv, nrot, hd);
+        float* kdst = L->k + ((size_t)kh * cap + (size_t)len) * hd;
+        for (uint32_t i = 0; i < hd; ++i) kdst[i] = kb[i];
+        const float* vsrc = vraw + kh * vd;
+        float* vdst = L->v + ((size_t)kh * cap + (size_t)len) * vd;
+        for (uint32_t i = 0; i < vd; ++i) vdst[i] = vsrc[i];
+    }
+    uint32_t tlen = len + 1u;
+    uint32_t nrep = nh / nkv; if (nrep < 1u) nrep = 1u;
+    float scale = 1.0f / sqrtf((float)hd);
+    uint32_t lim = vd < hd ? vd : hd;
+    for (uint32_t hh = 0; hh < nh; ++hh) {
+        const float* qsrc = qfull + hh * 2u * hd;
+        float* qb = g_attn_qh;
+        for (uint32_t i = 0; i < hd; ++i) qb[i] = qsrc[i];
+        hx_rms_norm_w(qb, L->q_norm, hd, eps);
+        hx_rope(qb, cosv, sinv, nrot, hd);
+        uint32_t kvh = hh / nrep;
+        if (kvh >= nkv) kvh = nkv - 1u;
+        const float* kc = L->k + (size_t)kvh * cap * hd;
+        const float* vc = L->v + (size_t)kvh * cap * vd;
+        float* sc = g_attn_scores;
+        for (uint32_t t = 0; t < tlen; ++t) {
+            const float* kt = kc + (size_t)t * hd;
+            double acc = 0.0;
+            for (uint32_t i = 0; i < hd; ++i) {
+                double qv = (double)qb[i];
+                double kv = (double)kt[i];
+                acc = acc + qv * kv;
+            }
+            sc[t] = (float)acc * scale;
+        }
+        float mx = sc[0];
+        for (uint32_t t = 1; t < tlen; ++t) if (sc[t] > mx) mx = sc[t];
+        float sum = 0.0f;
+        for (uint32_t t = 0; t < tlen; ++t) {
+            float e = hx_expf_exact(sc[t] - mx);
+            sc[t] = e;
+            sum = sum + e;
+        }
+        float denom = sum > 1e-30f ? sum : 1e-30f;
+        float inv = 1.0f / denom;
+        for (uint32_t t = 0; t < tlen; ++t) sc[t] = sc[t] * inv;
+        float* o = attn + hh * vd;
+        for (uint32_t i = 0; i < vd; ++i) o[i] = 0.0f;
+        for (uint32_t t = 0; t < tlen; ++t) {
+            float w = sc[t];
+            const float* vt = vc + (size_t)t * vd;
+            for (uint32_t i = 0; i < lim; ++i) {
+                float prod = w * vt[i];
+                o[i] = o[i] + prod;
+            }
+        }
+        for (uint32_t i = 0; i < lim; ++i) {
+            float g = hx_sigmoid_exact(qsrc[hd + i]);
+            o[i] = o[i] * g;
+        }
+    }
+    AEEResult r = hexora_npu_dense_matvec(0, o_slot, attn, (int)(nh * vd),
+        (float*)(bp + y_off), (int)embd, embd, nh * vd, o_kind);
+    if (r != AEE_SUCCESS) return 0;
+    L->len = len + 1u;
+    return 1;
 }
 
 #pragma clang fp contract(on)
@@ -1307,6 +1498,10 @@ static void hex_queue_worker(void* arg) {
                     if (bp && a < 64u) {
                         status = hx_ssm_op(a, b, bp, buf.size) ? 1u : 0u;
                     }
+                } else if (op == 7u) { // exact attention layer: a=layer, b=subcmd
+                    if (bp && a < 64u) {
+                        status = hx_attn_op(a, b, bp, buf.size) ? 1u : 0u;
+                    }
                 } else if (op == 9u) { // math probe: n floats -> 4 outputs each
                     const uint32_t xoff = 128u, yoff = 65664u;
                     if (a >= 1u && a <= 4096u &&
@@ -1388,6 +1583,7 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
 
 
 

@@ -6,6 +6,15 @@
 
 use crate::qweights::WeightStore;
 use crate::qwen4::Qwen4Config;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATTN_INIT_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Reset DSP-side attention KV caches (called by Model::reset).
+pub fn attn_reset() {
+    ATTN_INIT_MASK.store(0, Ordering::Relaxed);
+    let _ = crate::npu::attn_reset();
+}
 
 fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 
@@ -140,6 +149,57 @@ pub fn attn_step(
     if st.len >= st.cap { return Err("attention KV cache full".into()); }
     if pos != st.len { return Err(format!("attn pos {pos} != cache len {}", st.len)); }
     let p = format!("blk.{layer}");
+    // Opt-in exact full-attention layer on DSP: projections [q, k, v] +
+    // norm/rope + KV cache (DSP heap) + dense causal attention + gate +
+    // attn_output in ONE op (op=7). Dense range only (tlen <= indexer limit).
+    if crate::npu::env_flag("HEXORA_ATTN_EXACT", false) && crate::npu::available() {
+        let ratio = cfg.compress_ratios.get(layer).copied().unwrap_or(0) as usize;
+        let dense_limit = cfg.indexer_top_k + ratio.max(1) - 1;
+        let tlen = st.len + 1;
+        if !(ratio <= 1 || tlen <= dense_limit) {
+            return Err("HEXORA_ATTN_EXACT: contexte au-dela de l'indexeur (dense only)".into());
+        }
+        let bit = 1u64 << layer;
+        if ATTN_INIT_MASK.load(Ordering::Relaxed) & bit == 0 {
+            let qn = ws.tensor_f32(&format!("{p}.attn_q_norm.weight"))?;
+            let kn = ws.tensor_f32(&format!("{p}.attn_k_norm.weight"))?;
+            if qn.len() == hd && kn.len() == hd
+                && crate::npu::attn_init(layer, nh, nkv, hd, vd, st.cap, &qn, &kn) {
+                ATTN_INIT_MASK.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        if ATTN_INIT_MASK.load(Ordering::Relaxed) & bit != 0 {
+            let hq = ws.dense_handle(&format!("{p}.attn_q.weight"));
+            let hk = ws.dense_handle(&format!("{p}.attn_k.weight"));
+            let hv = ws.dense_handle(&format!("{p}.attn_v.weight"));
+            let ho = ws.dense_handle(&format!("{p}.attn_output.weight"));
+            match (hq, hk, hv, ho) {
+                (Some(hq), Some(hk), Some(hv), Some(ho)) => {
+                    let nr = cfg.n_rot.min(hd);
+                    let half = nr / 2;
+                    let mut cosv = vec![0.0f32; half];
+                    let mut sinv = vec![0.0f32; half];
+                    for i in 0..half {
+                        let freq = 1.0f32 / cfg.rope_theta.powf((2 * i) as f32 / nr as f32);
+                        let (s, c) = (pos as f32 * freq).sin_cos();
+                        sinv[i] = s;
+                        cosv[i] = c;
+                    }
+                    let mut out = vec![0.0f32; e];
+                    let tf = std::time::Instant::now();
+                    let ok = crate::npu::attn_step_fused(layer, xn, nh, nkv, hd, vd, pos,
+                        &cosv, &sinv, nr, cfg.rms_eps, hq, hk, hv, ho, &mut out);
+                    crate::prof::add(&crate::prof::ATTN_CORE, tf);
+                    if ok {
+                        st.len = tlen;
+                        return Ok(out);
+                    }
+                    return Err("HEXORA_ATTN_EXACT: DSP fused step failed".into());
+                }
+                _ => return Err("HEXORA_ATTN_EXACT: handles denses indisponibles".into()),
+            }
+        }
+    }
     // 0. QSA indexer raw key (computed from the same block input as q/k/v)
     if st.idx_dim != cfg.indexer_key_length { return Err("indexer dim mismatch".into()); }
     let _tj = std::time::Instant::now();

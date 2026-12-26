@@ -598,6 +598,75 @@ int hexora_client_gdn_step(int layer, const float* mixed, int cc, const float* z
     return 0;
 }
 
+int hexora_client_attn_init(int layer, int nh, int nkv, int hd, int vd, int cap,
+                            const float* q_norm, const float* k_norm) {
+    if (layer < 0 || layer >= 64 || nh < 1 || nkv < 1 || hd < 1 || vd < 1 || cap < 1 || !q_norm || !k_norm) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) return -2;
+    uint64_t need = 128u + (uint64_t)hd * 8u;
+    if (need > HEX_DQ_BYTES) return -3;
+    uint8_t* buf = (uint8_t*)g_dqbuf;
+    memset(buf, 0, 128);
+    uint32_t h[32] = {0};
+    h[0] = (uint32_t)nh; h[1] = (uint32_t)nkv; h[2] = (uint32_t)hd; h[3] = (uint32_t)vd; h[4] = (uint32_t)cap;
+    memcpy(buf, h, 128);
+    memcpy(buf + 128u, q_norm, (size_t)hd * 4u);
+    memcpy(buf + 128u + (size_t)hd * 4u, k_norm, (size_t)hd * 4u);
+    uint8_t rsp[192];
+    if (dq_call(7u, (uint32_t)layer, 0u, 0u, 0u, (uint32_t)need, rsp) != 0) return -4;
+    return 0;
+}
+
+int hexora_client_attn_step_fused(int layer, const float* xn, int embd, int nh, int nkv, int hd, int vd,
+                                  int pos, const float* cosv, const float* sinv, int nrot, float eps,
+                                  int q_h, int k_h, int v_h, int out_h, float* out) {
+    if (layer < 0 || layer >= 64 || !xn || !out || !cosv || !sinv || embd < 32 || (embd & 31)) return -1;
+    int hs[4] = { q_h, k_h, v_h, out_h };
+    int er[4] = { 2 * nh * hd, nkv * hd, nkv * vd, embd };
+    int ec[4] = { embd, embd, embd, nh * vd };
+    for (int i = 0; i < 4; ++i) {
+        if (hs[i] < 0 || hs[i] >= HEX_DENSE_MAX || g_dense[hs[i]].used != 1) return -2;
+        const DenseEnt* e = &g_dense[hs[i]];
+        if (e->cols != ec[i] || e->rows != er[i]) return -3;
+    }
+    if (g_h == 0 && hexora_client_open() != 0) return -4;
+    uint32_t half = (uint32_t)(nrot >> 1);
+    uint64_t xn_off = 128u;
+    uint64_t cos_off = (xn_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t sin_off = (cos_off + (uint64_t)half * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t y_off = (sin_off + (uint64_t)half * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t need = y_off + (uint64_t)embd * 4u;
+    if (need > HEX_DQ_BYTES) return -5;
+    uint8_t* buf = (uint8_t*)g_dqbuf;
+    memset(buf, 0, 128);
+    uint32_t h[32] = {0};
+    h[0] = (uint32_t)xn_off; h[1] = (uint32_t)y_off; h[2] = (uint32_t)embd;
+    memcpy(&h[3], &eps, 4);
+    h[4] = (uint32_t)cos_off; h[5] = (uint32_t)sin_off; h[6] = (uint32_t)nrot; h[7] = (uint32_t)pos;
+    for (int i = 0; i < 4; ++i) {
+        const DenseEnt* e = &g_dense[hs[i]];
+        int b = 16 + i * 3;
+        h[b] = (uint32_t)e->dsp_slot;
+        h[b + 1] = (uint32_t)e->rows;
+        h[b + 2] = (uint32_t)e->kind;
+    }
+    memcpy(buf, h, 128);
+    memcpy(buf + xn_off, xn, (size_t)embd * 4u);
+    memcpy(buf + cos_off, cosv, (size_t)half * 4u);
+    memcpy(buf + sin_off, sinv, (size_t)half * 4u);
+    uint8_t rsp[192];
+    if (dq_call(7u, (uint32_t)layer, 1u, 0u, 0u, (uint32_t)need, rsp) != 0) return -6;
+    memcpy(out, buf + y_off, (size_t)embd * 4u);
+    return 0;
+}
+
+int hexora_client_attn_reset(void) {
+    if (g_h == 0 && hexora_client_open() != 0) return -1;
+    memset(g_dqbuf, 0, 64);
+    uint8_t rsp[192];
+    if (dq_call(7u, 0u, 2u, 0u, 0u, 512u, rsp) != 0) return -2;
+    return 0;
+}
+
 int hexora_client_gdn_reset(void) {
     if (g_h == 0 && hexora_client_open() != 0) return -1;
     memset(g_dqbuf, 0, 64);
