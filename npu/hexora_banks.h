@@ -1,4 +1,4 @@
-﻿// One serialized transaction per routed layer. Rust holds LOCK until RPC returns.
+// One serialized transaction per routed layer. Rust holds LOCK until RPC returns.
 // The legacy pool supplies mappings, but never owns or evicts a live group.
 #define HX_ROUTES 8
 static uint64_t hx_version[HEX_FEXP_POOL], hx_serial;
@@ -286,7 +286,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             uint8_t* dst = (uint8_t*)e->base;
             uint64_t t1 = dq_now_ns();
             off_t offset=(off_t)((uint64_t)ids[r]*bytes);
-            int have=hx_take(&before,offset,dst,bytes);
+            int take_state=0; int have=hx_take(&before,offset,dst,bytes,&take_state);
             while (have<bytes) {
                 ssize_t got=pread(fd,(char*)dst+have,bytes-have,offset+have);
                 if (got<0 && errno==EINTR) continue;
