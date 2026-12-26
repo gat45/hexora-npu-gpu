@@ -29,13 +29,23 @@ pub fn moe_block(
     n_used: usize,
     expert_ff: usize,
 ) -> Result<MoeResult, String> {
+    moe_projected(ws, experts, layer, xn, n_expert, n_used, expert_ff, None)
+}
+
+pub(crate) fn moe_projected(
+    ws: &WeightStore, experts: &ExpertLayer, layer: usize, xn: &[f32],
+    n_expert: usize, n_used: usize, expert_ff: usize,
+    projected: Option<[Vec<f32>; 3]>,
+) -> Result<MoeResult, String> {
     let e = xn.len();
     if e == 0 { return Err("empty hidden".into()); }
     let p = format!("blk.{layer}");
     // 1. router logits + shared expert gate/up in one batched request: all
     // three tensors read the same hidden vector and none depends on routing.
     let ti = std::time::Instant::now();
-    let (logits, gate, up) = if crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+    let (logits, gate, up) = if let Some([lg, gt, upv]) = projected {
+        (lg, Some(gt), Some(upv))
+    } else if crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
         let names = [
             format!("{p}.ffn_gate_inp.weight"),
             format!("{p}.ffn_gate_shexp.weight"),
@@ -91,7 +101,9 @@ pub fn moe_block(
         let layers=ws.gguf.str("general.architecture")
             .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
         let mut gs = None;
-        if crate::npu::env_flag("HEXORA_OPBATCH", true) {
+        let fragment = std::env::var("HEXORA_MOE_FRAGMENT").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        if !(1..ids.len()).contains(&fragment) && crate::npu::env_flag("HEXORA_OPBATCH", true) {
             if let Some(h) = ws.dense_handle(&format!("{p}.ffn_down_shexp.weight")) {
                 if let Some((gr, sh)) = crate::npu::routed_group_shared(
                     &experts.path_str(), layer, layers as usize, &ids, experts.expert_stride(),

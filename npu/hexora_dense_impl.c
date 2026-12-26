@@ -16,6 +16,8 @@
 #include <qurt_hmx.h>
 #include <math.h>
 
+#define HX_PREFILL_DSP
+#include "hexora_prefill.h"
 #define HEXORA_NDENSE_MAP 4096
 // Unified budget: 512 dense-tensor slots [0,512), 511 expert slots and
 // 1 compact staging slot [512,1024). Host client mirrors these limits.
@@ -1778,7 +1780,9 @@ static void hex_queue_worker(void* arg) {
                 __builtin_memcpy(bp + 16, &mark, 4);
                 status = 1u;
             } else if (bp && buf.size >= 128u) {
-                if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
+                if (op == 12u) {
+                    status = hx_prefill_execute(bp,buf.size,a,b,c,d) ? 1u : 0u;
+                } else if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
                     const uint32_t xoff = 128u, yoff = 65664u;
                     if (a >= 6u && a <= 24u && (a % 3u) == 0u && b <= 16384u &&
                         yoff + (uint64_t)c * 4u <= buf.size) {

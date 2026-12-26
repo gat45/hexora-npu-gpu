@@ -18,6 +18,15 @@ prefix=r"""
 #include <limits.h>
 #include <sys/stat.h>
 #include <assert.h>
+#include <time.h>
+#define HEX_DENSE_MAX 1
+typedef struct { int used,cols,rows; } DenseEnt;
+static DenseEnt g_dense[1] __attribute__((unused));
+static inline uint64_t dq_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
 #define HEX_RPCMEM_HEAP 25
 #define HEX_RPCMEM_FLAGS 1
 #define FASTRPC_MAP_FD_DELAYED 0

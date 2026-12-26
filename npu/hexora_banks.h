@@ -22,15 +22,17 @@ typedef struct {
 static HxHistory hx_recent[HX_HISTORY];
 static uint64_t hx_hits_ahead,hx_hints,hx_advice_errors;
 // Look-ahead advice from the Rust predictor (top-k + residual momentum).
-// It only issues page-cache advice and counts useful predictions; it never
+// Uses page-cache hints or private staging and never
 // changes cache contents or selects experts.
 typedef struct {
     int n, pending;
-    dev_t dev; ino_t ino;
+    struct stat identity;
     off_t offsets[HX_ROUTES];
 } HxPrediction;
 static HxPrediction hx_pred[HX_HISTORY];
 static uint64_t hx_pred_issued, hx_pred_useful, hx_pred_matched, hx_pred_advice_errors;
+
+#include "hexora_async.h"
 
 int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* ids,
                          int count,int bytes) {
@@ -45,7 +47,9 @@ int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* i
     if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<(off_t)bytes) {
         close(fd); return -3;
     }
-    p->dev=st.st_dev; p->ino=st.st_ino;
+    p->identity=st;
+    const char *opt=getenv("HEXORA_ASYNC");
+    int async_on=opt && !strcmp(opt,"1");
     for (int i=0;i<count;i++) {
         uint64_t off=(uint64_t)ids[i]*bytes;
         if (off>(uint64_t)st.st_size-(uint64_t)bytes) continue;
@@ -53,10 +57,21 @@ int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* i
         int dup=0;
         for (int j=0;j<p->n;j++) if (p->offsets[j]==o) { dup=1; break; }
         if (dup) continue;
-        if (posix_fadvise(fd,o,bytes,POSIX_FADV_WILLNEED)) ++hx_pred_advice_errors;
+        int resident=0;
+        for (int j=0;j<hx_width;j++) {
+            FEnt *e=&g_fexp[j];
+            if (e->valid && hx_version[j] && e->off==o && e->bytes==bytes &&
+                same_file(&st,&e->identity)) { resident=1; break; }
+        }
+        if (resident) continue;
+        if (!async_on && posix_fadvise(fd,o,bytes,POSIX_FADV_WILLNEED)) {
+            ++hx_pred_advice_errors;
+            continue;
+        }
         p->offsets[p->n++]=o;
     }
     p->pending=p->n>0;
+    if (async_on) p->pending=hx_submit(fd,&st,p->offsets,p->n,bytes);
     close(fd);
     return 0;
 }
@@ -100,6 +115,7 @@ static void hx_remember(int layer,int layers,int fd,const struct stat* st,
         h->offsets[h->n++]=(off_t)((uint64_t)ids[i]*bytes);
 }
 static void hx_reset_plan(void) {
+    hx_async_stop();
     for (int i=0;i<HX_HISTORY;i++)
         if (hx_recent[i].fd_plus_one) close(hx_recent[i].fd_plus_one-1);
     memset(hx_recent,0,sizeof hx_recent);
@@ -158,7 +174,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                         int count,int bytes,const float* x,int embd,int ff,float* y,
                         int shared_handle,int shared_cols,int shared_rows,
                         const float* sh_x,float* sh_y) {
-    if (!g_h || !path || !ids || !x || !y || layer<0 || layer>=layers ||
+    if (layers>HX_HISTORY || !g_h || !path || !ids || !x || !y || layer<0 || layer>=layers ||
         count<1 || count>HX_ROUTES || bytes<=0 || embd<32 || ff<32 ||
         embd>INT_MAX/count || (embd&31) || (ff&31) ||
         (uint64_t)(embd/32)*(ff/32)*1728u!=(uint64_t)bytes) return -1;
@@ -215,13 +231,13 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             }
         }
         if (pick[r]<0) {
+            int predicted=0;
             HxPrediction* pr=&hx_pred[layer];
-            if (pr->pending && pr->dev==before.st_dev && pr->ino==before.st_ino)
+            if (pr->pending && same_file(&pr->identity,&before))
                 for (int j=0;j<pr->n;j++)
                     if (pr->offsets[j]==(off_t)off) {
-                        ++hx_pred_matched; ++hx_pred_useful; pr->offsets[j]=-1; break;
+                        ++hx_pred_matched; predicted=1; pr->offsets[j]=-1; break;
                     }
-            int predicted=0;
             if (hx_ahead && layers<=HX_HISTORY) {
                 HxHistory* h=&hx_recent[layer];
                 if (h->issued && same_file(&before,&h->identity))
@@ -270,7 +286,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             uint8_t* dst = (uint8_t*)e->base;
             uint64_t t1 = dq_now_ns();
             off_t offset=(off_t)((uint64_t)ids[r]*bytes);
-            int have=0;
+            int have=hx_take(&before,offset,dst,bytes);
             while (have<bytes) {
                 ssize_t got=pread(fd,(char*)dst+have,bytes-have,offset+have);
                 if (got<0 && errno==EINTR) continue;
@@ -296,59 +312,76 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     }
     if (fstat(fd,&after) || !same_file(&before,&after)) goto done;
     hx_predict(layer,layers,bytes);
-    rc=-1;
-#ifdef HX_DSPQUEUE
-    if (dspqueue_enabled()) {
-        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
-        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
-        if (xneed > need) need = xneed;
-        if (shared_handle < 0 && need <= HEX_DQ_BYTES && dq_init() == 0) {
-            memcpy(g_dqbuf, slots, (size_t)count * sizeof(uint32_t));
-            memcpy((uint8_t*)g_dqbuf + 64, versions, (size_t)count * sizeof(uint64_t));
-            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
-            uint8_t rsp[192];
-            if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u, (uint32_t)need, rsp) == 0) {
-                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
-                rc = 0;
-            }
-        } else if (shared_handle >= 0 && dq_init() == 0) {
-            // One opbatch (op 5) executes the routed experts and the shared
-            // expert down projection back to back in a single dspqueue roundtrip.
-            uint64_t slots_off = 256u, vers_off = 320u, xg_off = 512u;
-            uint64_t xs_off = (xg_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t yg_off = (xs_off + (uint64_t)shared_cols * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t ys_off = (yg_off + (uint64_t)count * (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
-            uint64_t need2 = ys_off + (uint64_t)shared_rows * 4u;
-            if (need2 <= HEX_DQ_BYTES) {
-                uint8_t* buf = (uint8_t*)g_dqbuf;
-                memset(buf, 0, 512);
-                uint32_t nops = 2u;
-                uint32_t d0[10] = { 2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
-                    (uint32_t)xg_off, (uint32_t)yg_off, (uint32_t)slots_off, (uint32_t)vers_off, 0u };
-                uint32_t d1[10] = { 3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols, (uint32_t)shared_rows,
-                    (uint32_t)sde->kind, (uint32_t)xs_off, (uint32_t)ys_off, 0u, 0u, 0u };
-                memcpy(buf, &nops, 4);
-                memcpy(buf + 32u, d0, 40u);
-                memcpy(buf + 96u, d1, 40u);
-                memcpy(buf + slots_off, slots, (size_t)count * sizeof(uint32_t));
-                memcpy(buf + vers_off, versions, (size_t)count * sizeof(uint64_t));
-                memcpy(buf + xg_off, x, (size_t)embd * sizeof(float));
-                memcpy(buf + xs_off, sh_x, (size_t)shared_cols * sizeof(float));
+    // Pin the entire real top-k once. Fragment only the dispatch, never
+    // change the bank partition, replacement policy or reduction order.
+    int total=count, width=count;
+    const char *frag=getenv("HEXORA_MOE_FRAGMENT");
+    if (shared_handle<0 && frag && frag[0]>='1' && frag[0]<='8' && !frag[1]
+        && frag[0]-'0'<width) width=frag[0]-'0';
+    for (int base=0;base<total;base+=width) {
+        count=total-base<width?total-base:width;
+        uint32_t *slot_part=slots+base;
+        uint64 *version_part=versions+base;
+        float *out_part=y+(size_t)base*embd;
+        rc=-1;
+    #ifdef HX_DSPQUEUE
+        if (dspqueue_enabled()) {
+            uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
+            uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
+            if (xneed > need) need = xneed;
+            if (shared_handle < 0 && need <= HEX_DQ_BYTES && dq_init() == 0) {
+                memcpy(g_dqbuf, slot_part, (size_t)count * sizeof(uint32_t));
+                memcpy((uint8_t*)g_dqbuf + 64, version_part, (size_t)count * sizeof(uint64_t));
+                memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
                 uint8_t rsp[192];
-                if (dq_call(5u, 2u, 2u, 0u, 0u, (uint32_t)need2, rsp) == 0) {
-                    memcpy(y, buf + yg_off, (size_t)count * (size_t)embd * sizeof(float));
-                    memcpy(sh_y, buf + ys_off, (size_t)shared_rows * sizeof(float));
+                if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u, (uint32_t)need, rsp) == 0) {
+                    memcpy(out_part, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
                     rc = 0;
+                }
+            } else if (shared_handle >= 0 && dq_init() == 0) {
+                // One opbatch (op 5) executes the routed experts and the shared
+                // expert down projection back to back in a single dspqueue roundtrip.
+                uint64_t slots_off = 256u, vers_off = 320u, xg_off = 512u;
+                uint64_t xs_off = (xg_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t yg_off = (xs_off + (uint64_t)shared_cols * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t ys_off = (yg_off + (uint64_t)count * (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+                uint64_t need2 = ys_off + (uint64_t)shared_rows * 4u;
+                if (need2 <= HEX_DQ_BYTES) {
+                    uint8_t* buf = (uint8_t*)g_dqbuf;
+                    memset(buf, 0, 512);
+                    uint32_t nops = 2u;
+                    uint32_t d0[10] = { 2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
+                        (uint32_t)xg_off, (uint32_t)yg_off, (uint32_t)slots_off, (uint32_t)vers_off, 0u };
+                    uint32_t d1[10] = { 3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols, (uint32_t)shared_rows,
+                        (uint32_t)sde->kind, (uint32_t)xs_off, (uint32_t)ys_off, 0u, 0u, 0u };
+                    memcpy(buf, &nops, 4);
+                    memcpy(buf + 32u, d0, 40u);
+                    memcpy(buf + 96u, d1, 40u);
+                    memcpy(buf + slots_off, slot_part, (size_t)count * sizeof(uint32_t));
+                    memcpy(buf + vers_off, version_part, (size_t)count * sizeof(uint64_t));
+                    memcpy(buf + xg_off, x, (size_t)embd * sizeof(float));
+                    memcpy(buf + xs_off, sh_x, (size_t)shared_cols * sizeof(float));
+                    uint8_t rsp[192];
+                    if (dq_call(5u, 2u, 2u, 0u, 0u, (uint32_t)need2, rsp) == 0) {
+                        memcpy(out_part, buf + yg_off, (size_t)count * (size_t)embd * sizeof(float));
+                        memcpy(sh_y, buf + ys_off, (size_t)shared_rows * sizeof(float));
+                        rc = 0;
+                    }
                 }
             }
         }
+    #endif
+        if (rc != 0 && shared_handle < 0) rc=hexora_npu_routed_group(g_h,slot_part,count,version_part,count,x,embd,out_part,embd*count,embd,ff);
+        if (rc) break;
     }
-#endif
-    if (rc != 0 && shared_handle < 0) rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
+    count=total;
+    if (fexp_profile && width<total)
+        fprintf(stderr,"HX_FRAGMENT layer=%d width=%d parts=%d rc=%d\n",layer,width,(total+width-1)/width,rc);
     if (rc == 0) {
         ++hx_groups;
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
     }
+    if (fexp_profile && layer==layers-1) hx_async_report();
     if (fexp_profile && layer==layers-1)
         fprintf(stderr,"HEXORA_BANK_MISS map_ms=%llu read_ms=%llu flush_ms=%llu misses=%llu\n",
             (unsigned long long)(hx_t_map/1000000ull),(unsigned long long)(hx_t_read/1000000ull),

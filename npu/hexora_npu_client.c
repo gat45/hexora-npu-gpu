@@ -1009,6 +1009,36 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
 #endif
 
 #ifdef HX_DENSE_BATCH
+#ifdef HX_DSPQUEUE
+#include "hexora_prefill.h"
+int hexora_client_prefill(const int *handles,int m,const float *x,int cols,
+                          float *y,int rows,int dma) {
+    uint64_t need=hx_prefill_size(m,cols,rows);
+    if (!g_h || !handles || !x || !y || !need || need>HEX_DQ_BYTES ||
+        !dspqueue_enabled() || dq_init()!=0) return -1;
+    uint32_t plan[9];
+    int left=rows;
+    for (int i=0;i<3;i++) {
+        int h=handles[i];
+        if (h<0 || h>=HEX_DENSE_MAX) return -2;
+        const DenseEnt *e=&g_dense[h];
+        if (e->used!=1 || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
+        plan[3*i]=e->dsp_slot;
+        plan[3*i+1]=e->rows;
+        plan[3*i+2]=e->kind;
+        left-=e->rows;
+    }
+    if (left) return -4;
+    uint8_t *buf=(uint8_t*)g_dqbuf;
+    memcpy(buf,plan,sizeof plan);
+    memcpy(buf+128,x,(size_t)m*cols*4);
+    uint8_t rsp[192];
+    if (dq_call(12u,m,cols,rows,dma,(uint32_t)need,rsp)) return -5;
+    memcpy(y,buf+128+(size_t)m*cols*4,(size_t)m*rows*4);
+    return 0;
+}
+#endif
+
 int hexora_client_dense_batch(const int* handles,int count,const float* x,int cols,
                               float* y,int len,int dma) {
     if (!g_h || !handles || !x || !y || count<2 || count>8 || cols<=0 || len<=0) return -1;

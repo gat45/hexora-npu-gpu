@@ -6,7 +6,7 @@
 
 use crate::attention::{attn_step, AttnState};
 use crate::experts::ExpertLayer;
-use crate::moe::moe_block;
+use crate::moe::moe_projected;
 use crate::ple::{ple_apply, PleState};
 use crate::descriptor::{Backend, EngineDescriptor};
 use crate::engine::{Engine, EngineError, GenerationConfig, Request, TokenEvent};
@@ -31,6 +31,7 @@ pub struct Qwen4Model {
     expert_layers: Vec<Option<ExpertLayer>>,
     layers: Vec<LayerStates>,
     ple_state: Option<PleState>,
+    transitions: Option<crate::TransitionTable>,
     predictor: Option<crate::lookahead::Predictor>,
     tokens: Vec<u32>,
     pos: usize,
@@ -52,8 +53,10 @@ impl Qwen4Model {
         for _ in 0..cfg.n_layer { layers.push(LayerStates { ssm: None, attn: None }); }
         let ple_state = if cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&cfg)) };
         let stride = (cfg.n_embd / 32) * (cfg.expert_ff / 32) * 1728;
-        let predictor = if crate::npu::flag("HEXORA_PREDICT") && cfg.n_expert > 0
-            && (Self::bank_has_overflow(cfg.n_layer, cfg.n_used, stride)
+        let transitions = crate::npu::flag("HEXORA_TRANSITIONS")
+            .then(|| crate::TransitionTable::with_limit(16384));
+        let predictor = if transitions.is_none() && crate::npu::flag("HEXORA_PREDICT") && cfg.n_expert > 0
+            && (Self::bank_has_overflow(cfg.n_layer, cfg.n_expert, stride)
                 || crate::npu::flag("HEXORA_PREDICT_ALWAYS")) {
             Some(crate::lookahead::Predictor::new(cfg.n_layer, cfg.n_expert))
         } else { None };
@@ -61,7 +64,7 @@ impl Qwen4Model {
             ws, cfg, tokenizer,
             experts_dir: experts_dir.to_path_buf(),
             expert_layers: (0..0).map(|_| None).collect(),
-            layers, ple_state, predictor, tokens: Vec::new(), pos: 0, max_ctx,
+            layers, ple_state, transitions, predictor, tokens: Vec::new(), pos: 0, max_ctx,
         })
     }
 
@@ -78,6 +81,9 @@ impl Qwen4Model {
         self.ple_state = if self.cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&self.cfg)) };
         if self.predictor.is_some() {
             self.predictor = Some(crate::lookahead::Predictor::new(self.cfg.n_layer, self.cfg.n_expert));
+        }
+        if self.transitions.is_some() {
+            self.transitions = Some(crate::TransitionTable::with_limit(16384));
         }
         self.tokens.clear();
         self.pos = 0;
@@ -203,18 +209,12 @@ impl Qwen4Model {
         }
     }
 
-    /// The bank cache only misses when its shared slots cannot pin every
-    /// route of every layer. Look-ahead prediction is skipped otherwise.
-    fn bank_has_overflow(layers: usize, count: usize, stride: usize) -> bool {
+    // Current top-k capacity does not imply residence of future routes.
+    fn bank_has_overflow(layers: usize, experts: usize, stride: usize) -> bool {
         let mib = std::env::var("HEXORA_BANK_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        if mib == 0 || layers == 0 || stride == 0 || count == 0 { return false; }
-        let size = (stride + 8191) & !4095;
-        let slots = ((mib as u64) << 20) / size as u64;
-        let cap = slots.min(3519) as usize; // HEX_FEXP_POOL
-        if cap < count { return false; }
-        if cap / count >= layers { return false; }
-        let keep = if layers > 1 { (cap - count) / (layers - 1) } else { 0 };
-        keep < count
+        let size = stride.saturating_add(8191) & !4095;
+        let slots = mib.saturating_mul(1 << 20) / size;
+        mib > 0 && slots.min(3519) < layers.saturating_mul(experts)
     }
 
     fn expert_layer(&mut self, layer: usize) -> Result<&ExpertLayer, String> {
@@ -236,11 +236,15 @@ impl Qwen4Model {
     /// and the huge output projection are skipped (logits are only needed for
     /// the last token of a prompt, not for every prefill token).
     pub fn forward_token_impl(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, String> {
-        if self.pos >= self.max_ctx { return Err(format!("context full at {}", self.max_ctx)); }
+        self.forward_chunk(&[token], want_logits)
+    }
+
+    fn forward_chunk(&mut self, ids: &[u32], want_logits: bool) -> Result<Vec<f32>, String> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        if ids.len() > self.max_ctx.saturating_sub(self.pos) { return Err(format!("context full at {}", self.max_ctx)); }
         self.init_vectors();
         let dm = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
-        let d = hc * dm;
         let prof = std::env::var("HEXORA_PROF").map(|v| v == "1").unwrap_or(false);
         let mut t_emb = std::time::Duration::ZERO;
         let mut t_ple = std::time::Duration::ZERO;
@@ -250,80 +254,126 @@ impl Qwen4Model {
         let mut t_moe = std::time::Duration::ZERO;
         let mut t_head = std::time::Duration::ZERO;
         let _t0 = std::time::Instant::now();
-        let emb = self.token_embedding(token)?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for &token in ids {
+            let emb = self.token_embedding(token)?;
+            rows.push(emb.repeat(hc));
+        }
         t_emb += _t0.elapsed();
         crate::prof::add(&crate::prof::EMB, _t0);
-        self.tokens.push(token);
-        let mut res = vec![0.0f32; d];
-        for s in 0..hc { res[s * dm..(s + 1) * dm].copy_from_slice(&emb); }
         let pos = self.pos;
+        self.tokens.extend_from_slice(ids);
         let debug_pred = crate::npu::flag("HEXORA_PREDICT_DEBUG");
         let mut pending_pred: Vec<u32> = Vec::new();
+        let mut pred_us = 0u128;
         for l in 0..self.cfg.n_layer {
             let p = format!("blk.{l}");
-            let _tp = std::time::Instant::now();
-            if self.cfg.is_ple_layer(l) {
-                if let Some(ps) = self.ple_state.as_mut() {
-                    ple_apply(&self.ws, &self.cfg, l, ps, &mut res, &self.tokens)?;
-                }
-            }
-            t_ple += _tp.elapsed();
-            crate::prof::add(&crate::prof::PLE, _tp);
-            let _tc1 = std::time::Instant::now();
-            let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), &res, Some(&format!("{p}.hc_attn_inject.weight")))?;
-            t_hc1 += _tc1.elapsed();
-            let _tcore = std::time::Instant::now();
-            let out = if self.cfg.is_full_attention(l) {
-                if self.layers[l].attn.is_none() {
-                    self.layers[l].attn = Some(AttnState::new(&self.cfg, self.max_ctx));
-                }
-                attn_step(&self.ws, &self.cfg, l, self.layers[l].attn.as_mut().unwrap(), &mix, pos)?
-            } else {
-                if self.layers[l].ssm.is_none() {
-                    self.layers[l].ssm = Some(SsmState::new(&self.cfg));
-                }
-                ssm_step(&self.ws, &self.cfg, l, self.layers[l].ssm.as_mut().unwrap(), &mix)?
-            };
-            Self::hc_combine(&mut res, &out, &inj, hc, dm);
-            t_core += _tcore.elapsed();
-
-            let _tc2 = std::time::Instant::now();
-            let (mix2, inj2) = self.hc_mix(&format!("{p}.hc_ffn"), &res, Some(&format!("{p}.hc_ffn_inject.weight")))?;
-            t_hc2 += _tc2.elapsed();
-            // MoE block needs a shared borrow of expert layer; open first, then call
-            let _tmo = std::time::Instant::now();
-            let _ = self.expert_layer(l)?;
-            let experts = self.expert_layers[l].as_ref().unwrap();
-            let r = moe_block(&self.ws, experts, l, &mix2, self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff)?;
-            if debug_pred && !pending_pred.is_empty() {
-                let hit = r.routes.iter().filter(|(i, _)| pending_pred.contains(&(*i as u32))).count();
-                eprintln!("HX_PRED pos={pos} layer={l} k={} overlap={hit} pred={:?} actual={:?}",
-                    pending_pred.len(), pending_pred, r.routes.iter().map(|(i, _)| *i as u32).collect::<Vec<_>>());
-            }
-            pending_pred.clear();
-            // Look-ahead top-k with residual momentum: predict the next
-            // layer's experts from this layer's FFN input and advise the bank
-            // cache. Advice never changes real routing or cache selection.
-            if let Some(pred) = self.predictor.as_mut() {
-                pred.observe(l, &r.router_logits);
-                if l + 1 < self.cfg.n_layer && crate::npu::available() && crate::npu::group_requested() {
-                    let name = format!("blk.{}.ffn_gate_inp.weight", l + 1);
-                    if let Ok(plogits) = self.ws.matvec(&name, &mix2) {
-                        let ids: Vec<u32> = pred.predict(l + 1, &plogits, self.cfg.n_used)
-                            .into_iter().filter(|&i| i >= 0).map(|i| i as u32).collect();
-                        if !ids.is_empty() {
-                            let next_path = self.experts_dir.join(format!("layer_{:03}.bin", l + 1));
-                            let next_path = next_path.to_string_lossy().into_owned();
-                            let _ = crate::npu::advise(&next_path, l + 1, self.cfg.n_layer,
-                                &ids, experts.expert_stride());
-                            if debug_pred { pending_pred = ids; }
-                        }
+            let mut mixes = Vec::with_capacity(ids.len());
+            let mut injections = Vec::with_capacity(ids.len());
+            for (offset, res) in rows.iter_mut().enumerate() {
+                let pos = self.pos + offset;
+                let _tp = std::time::Instant::now();
+                if self.cfg.is_ple_layer(l) {
+                    if let Some(ps) = self.ple_state.as_mut() {
+                        ple_apply(&self.ws, &self.cfg, l, ps, res, &self.tokens[..=pos])?;
                     }
                 }
+                t_ple += _tp.elapsed();
+                crate::prof::add(&crate::prof::PLE, _tp);
+                let _tc1 = std::time::Instant::now();
+                let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), res, Some(&format!("{p}.hc_attn_inject.weight")))?;
+                t_hc1 += _tc1.elapsed();
+                let _tcore = std::time::Instant::now();
+                let out = if self.cfg.is_full_attention(l) {
+                    if self.layers[l].attn.is_none() {
+                        self.layers[l].attn = Some(AttnState::new(&self.cfg, self.max_ctx));
+                    }
+                    attn_step(&self.ws, &self.cfg, l, self.layers[l].attn.as_mut().unwrap(), &mix, pos)?
+                } else {
+                    if self.layers[l].ssm.is_none() {
+                        self.layers[l].ssm = Some(SsmState::new(&self.cfg));
+                    }
+                    ssm_step(&self.ws, &self.cfg, l, self.layers[l].ssm.as_mut().unwrap(), &mix)?
+                };
+                Self::hc_combine(res, &out, &inj, hc, dm);
+                t_core += _tcore.elapsed();
+
+                let _tc2 = std::time::Instant::now();
+                let (mix2, inj2) = self.hc_mix(&format!("{p}.hc_ffn"), res, Some(&format!("{p}.hc_ffn_inject.weight")))?;
+                t_hc2 += _tc2.elapsed();
+                mixes.push(mix2);
+                injections.push(inj2);
             }
-            Self::hc_combine(&mut res, &r.output, &inj2, hc, dm);
-            t_moe += _tmo.elapsed();
+            // Keep the native dense dispatch when enabled. A CPU substitution
+            // for a quantized DSP projection can change the router top-k.
+            let mut projected = Vec::new();
+            if ids.len() > 1 && !crate::npu::dense_requested() {
+                let start = std::time::Instant::now();
+                let lg = self.ws.project_rows(&format!("{p}.ffn_gate_inp.weight"), &mixes)?;
+                let gt = self.ws.project_rows(&format!("{p}.ffn_gate_shexp.weight"), &mixes)?;
+                let up = self.ws.project_rows(&format!("{p}.ffn_up_shexp.weight"), &mixes)?;
+                projected = lg.into_iter().zip(gt).zip(up).map(|((l,g),u)| [l,g,u]).collect();
+                t_moe += start.elapsed();
+                crate::prof::add(&crate::prof::MOE_ROUTER, start);
+            }
+            if ids.len()>1 && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH")
+                && crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_PREFILL_DSP") {
+                let start=std::time::Instant::now();
+                match self.ws.prefill_moe(&p,&mixes) {
+                    Some(batch) => projected=batch,
+                    None => crate::npu::note_batch_error(),
+                }
+                if prof { eprintln!("HX_PREFILL_DSP layer={l} rows={} us={}",projected.len(),start.elapsed().as_micros()); }
+                t_moe+=start.elapsed();
+                crate::prof::add(&crate::prof::MOE_ROUTER,start);
+            }
+            let mut projected = projected.into_iter();
+            self.expert_layer(l)?;
+            let experts = self.expert_layers[l].as_ref().unwrap();
+            for ((res, mix2), inj2) in rows.iter_mut().zip(&mixes).zip(&injections) {
+                let previous = std::mem::take(&mut pending_pred);
+                let _tmo = std::time::Instant::now();
+                let r = moe_projected(&self.ws, experts, l, mix2, self.cfg.n_expert,
+                    self.cfg.n_used, self.cfg.expert_ff, projected.next())?;
+                if let Some(pred) = self.predictor.as_mut() {
+                    pred.observe(l, &r.router_logits);
+                }
+                if debug_pred && !previous.is_empty() {
+                    let hit = r.routes.iter().filter(|(i, _)| previous.contains(&(*i as u32))).count();
+                    eprintln!("HX_PRED pos={pos} layer={l} k={} overlap={hit} pred={:?} actual={:?}",
+                        previous.len(), previous, r.routes.iter().map(|(i, _)| *i as u32).collect::<Vec<_>>());
+                }
+                Self::hc_combine(res, &r.output, inj2, hc, dm);
+                t_moe += _tmo.elapsed();
+                // Submit only after consuming the previous staging job.
+                if ids.len() == 1 && (self.predictor.is_some() || self.transitions.is_some())
+                    && crate::npu::available() && crate::npu::group_requested() {
+                    let start = std::time::Instant::now();
+                    let next = l + 1;
+                    let predicted = if let Some(table) = self.transitions.as_mut() {
+                        let actual: Vec<_> = r.routes.iter().map(|r| r.0 as u32).collect();
+                        table.observe(l as u32, &actual);
+                        table.predict(next as u32, self.cfg.n_used)
+                    } else if next < self.cfg.n_layer {
+                        let name = format!("blk.{next}.ffn_gate_inp.weight");
+                        match (self.predictor.as_mut(), self.ws.matvec(&name, mix2)) {
+                            (Some(pred), Ok(scores)) => pred.predict(next, &scores, self.cfg.n_used)
+                                .into_iter().map(|id| id as u32).collect(),
+                            _ => Vec::new(),
+                        }
+                    } else { Vec::new() };
+                    if next < self.cfg.n_layer && !predicted.is_empty() {
+                        let path = self.experts_dir.join(format!("layer_{next:03}.bin"));
+                        let ok = crate::npu::advise(&path.to_string_lossy(), next,
+                            self.cfg.n_layer, &predicted, experts.expert_stride());
+                        if debug_pred && ok { pending_pred = predicted; }
+                    }
+                    pred_us += start.elapsed().as_micros();
+                }
+            }
         }
+        let res = rows.last().unwrap();
+        if prof { eprintln!("HX_CHUNK pos={pos} rows={} predict_us={pred_us}", ids.len()); }
         // final hyper-connection head mixer (no inject) + output projection;
         // skipped for intermediate prompt tokens where logits are discarded.
         let mut logits = Vec::new();
@@ -348,7 +398,7 @@ impl Qwen4Model {
                 t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
                 t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
         }
-        self.pos += 1;
+        self.pos += ids.len();
         Ok(logits)
     }
 
@@ -357,10 +407,21 @@ impl Qwen4Model {
     /// token's logits (empty only if `tokens` is empty).
     pub fn forward_tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if tokens.is_empty() { return Ok(Vec::new()); }
-        let last = tokens.len() - 1;
+        let width = std::env::var("HEXORA_PREFILL_BATCH").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 32);
+        self.prefill(tokens, width)
+    }
+
+    fn prefill(&mut self, tokens: &[u32], width: usize) -> Result<Vec<f32>, String> {
+        if tokens.len() > self.max_ctx.saturating_sub(self.pos) {
+            return Err("prompt exceeds remaining context".into());
+        }
+        // The current PLE history is shared by layers.
+        let width = if self.cfg.ple_layers.len() > 1 { 1 } else { width };
+        let mut chunks = tokens.chunks(width).peekable();
         let mut logits = Vec::new();
-        for (i, &id) in tokens.iter().enumerate() {
-            logits = self.forward_token_impl(id, i == last)?;
+        while let Some(chunk) = chunks.next() {
+            logits = self.forward_chunk(chunk, chunks.peek().is_none())?;
         }
         Ok(logits)
     }
@@ -466,3 +527,7 @@ impl Engine for Qwen4Engine {
     }
 }
 
+
+#[cfg(test)]
+#[path = "tests/fixtures/prefill_fixture.rs"]
+mod prefill_fixture;

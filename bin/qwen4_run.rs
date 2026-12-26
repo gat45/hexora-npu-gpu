@@ -59,7 +59,7 @@ fn report_npu(require: bool) {
     let (groups,errors)=moteur::npu::group_stats();
     println!("QWEN4_BANK groups={groups} errors={errors}");
     let (pred_calls,pred_errors)=moteur::npu::pred_stats();
-    if moteur::npu::flag("HEXORA_PREDICT") {
+    if moteur::npu::flag("HEXORA_PREDICT") || moteur::npu::flag("HEXORA_TRANSITIONS") {
         println!("QWEN4_PRED calls={pred_calls} errors={pred_errors}");
         if require && pred_errors!=0 {
             eprintln!("QWEN4_PRED_REQUIRED: look-ahead advice failed"); std::process::exit(1);

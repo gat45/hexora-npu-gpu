@@ -68,7 +68,14 @@ int main(void){
         for(int r=0;r<8;r++)for(int j=0;j<(pass?32:1);j++)
           assert(y[r*32+j]==(unsigned char)(l+3*ids[r]+j));
       }
-      assert((uint64_t)next_slot==(pass?hx_read_bytes:fexp_bytes)/sizeof w);
+      if (pass) {
+        assert(next_slot>0 && next_slot<=hx_width);
+        assert(hx_read_bytes==hx_n_miss*sizeof w);
+        assert(hx_hits+hx_n_miss==3840);
+        int live=0;
+        for(int i=0;i<hx_width;i++) live+=g_fexp[i].used==1;
+        assert(live==next_slot);
+      } else assert((uint64_t)next_slot==fexp_bytes/sizeof w);
       if(!pass){baseline=fexp_bytes;original_calls=rpc_count+2*next_slot;}
       else {
         assert(rpc_count==480 && hx_groups==480);
@@ -81,7 +88,7 @@ int main(void){
           printf("ahead=%llu matched=%llu\n",(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead);
         }
         int total=rpc_count+2*next_slot;
-        printf("including one DSP map and unmap per miss through teardown: %d -> %d (%.2f%% fewer)\n",original_calls,total,100.0*(1.-(double)total/original_calls));
+        printf("including one DSP map and unmap per mapping through teardown: %d -> %d (%.2f%% fewer)\n",original_calls,total,100.0*(1.-(double)total/original_calls));
         ids[0]=ids[1];assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
         ids[0]=64;assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
       }
