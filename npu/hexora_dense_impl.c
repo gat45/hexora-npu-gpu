@@ -511,6 +511,25 @@ static int dense_matvec_f32_any(const float* W, const float* x, float* y, uint32
 // reduction (32-entry table, degree-3 polynomial in the reduced argument),
 // rounded once to float. Verified bit-identical to the host expf on device
 // (4400 random values, 0 mismatches). Used by opt-in exact fused HC/GDN ops.
+// Inline double fused multiply-add (exact product via Dekker split + TwoSum)
+// to avoid the slow libm fma call on Hexagon; verified bit-exact through the
+// exponential/logarithm probes against the host reference.
+#pragma clang fp contract(off)
+static inline double hx_fma_d(double a, double b, double c) {
+    double p = a * b;
+    double ca = 134217729.0 * a;
+    double ahi = ca - (ca - a);
+    double alo = a - ahi;
+    double cb = 134217729.0 * b;
+    double bhi = cb - (cb - b);
+    double blo = b - bhi;
+    double err = ((ahi * bhi - p) + ahi * blo + alo * bhi) + alo * blo;
+    double s = c + p;
+    double bb = s - c;
+    double e2 = (c - (s - bb)) + (p - bb);
+    return s + (e2 + err);
+}
+#pragma clang fp contract(on)
 static double hx_round_away(double v) {
     double t = (double)(long long)v;
     double f = v - t;
@@ -549,10 +568,10 @@ static float hx_expf_exact(float x) {
     long long k = (long long)kd;
     double r = d0 - kd;
     uint64_t tb = T[(uint32_t)k & 31u] + ((uint64_t)k << 47);
-    double q = fma(c1, r, c2);
+    double q = hx_fma_d(c1, r, c2);
     double r2 = r * r;
-    double p = fma(r, c3, 1.0);
-    q = fma(r2, q, p);
+    double p = hx_fma_d(r, c3, 1.0);
+    q = hx_fma_d(r2, q, p);
     double sc;
     __builtin_memcpy(&sc, &tb, 8);
     return (float)(q * sc);
@@ -588,29 +607,38 @@ static float hx_logf_exact(float x) {
     uint64_t b118 = 0x3fd5575b0be00b6aull, b120 = 0xbfdffffef20a4123ull;
     __builtin_memcpy(&ln2, &bl, 8); __builtin_memcpy(&c110, &b110, 8);
     __builtin_memcpy(&c118, &b118, 8); __builtin_memcpy(&c120, &b120, 8);
-    double u = fma(lo, y, -1.0);
-    double d1 = fma(ln2, e, hi);
-    double d2 = fma(c118, u, c120);
+    double u = hx_fma_d(lo, y, -1.0);
+    double d1 = hx_fma_d(ln2, e, hi);
+    double d2 = hx_fma_d(c118, u, c120);
     double u2 = u * u;
     double d0 = d1 + u;
-    d2 = fma(c110, u2, d2);
-    d0 = fma(u2, d2, d0);
+    d2 = hx_fma_d(c110, u2, d2);
+    d0 = hx_fma_d(u2, d2, d0);
     return (float)d0;
 }
 #pragma clang fp contract(off)
 static float hx_silu_exact(float x) { return x / (1.0f + hx_expf_exact(-x)); }
 static float hx_sigmoid_exact(float x) { return 1.0f / (1.0f + hx_expf_exact(-x)); }
-static void hx_hc_combine_exact(const float* __restrict xn, const float* __restrict g,
-                                float* __restrict mix, uint32_t dm, uint32_t hc, float inv) {
-    for (uint32_t c = 0; c < dm; ++c) {
+typedef struct { const float* xn; const float* g; float* mix; uint32_t dm, hc; float inv; } HxHcPar;
+static void hx_hc_combine_job(void* a, unsigned tid, unsigned n) {
+    HxHcPar* p = (HxHcPar*)a;
+    uint32_t c0 = (uint32_t)((uint64_t)p->dm * tid / n);
+    uint32_t c1 = (uint32_t)((uint64_t)p->dm * (tid + 1) / n);
+    for (uint32_t c = c0; c < c1; ++c) {
         float acc = 0.0f;
-        for (uint32_t s = 0; s < hc; ++s) {
-            float sig = hx_sigmoid_exact(g[s * dm + c]);
-            float prod = xn[s * dm + c] * sig;
+        for (uint32_t s = 0; s < p->hc; ++s) {
+            float sig = hx_sigmoid_exact(p->g[s * p->dm + c]);
+            float prod = p->xn[s * p->dm + c] * sig;
             acc = acc + prod;
         }
-        mix[c] = acc * inv;
+        p->mix[c] = acc * p->inv;
     }
+}
+static void hx_hc_combine_exact(const float* __restrict xn, const float* __restrict g,
+                                float* __restrict mix, uint32_t dm, uint32_t hc, float inv) {
+    HxHcPar p = { xn, g, mix, dm, hc, inv };
+    if (dm >= 256u) hex_pool_run(hx_hc_combine_job, &p, 4u);
+    else hx_hc_combine_job(&p, 0u, 1u);
 }
 #pragma clang fp contract(on)
 
@@ -752,6 +780,82 @@ static float* g_ssm_att;
 static float* g_ssm_conv;
 
 #pragma clang fp contract(off)
+typedef struct { uint32_t cc, dc, keep; const float* mixed; float* conv_out;
+                 const float* conv_w; const float* conv_st; } HxSsmConvPar;
+static void hx_ssm_conv_job(void* a, unsigned tid, unsigned n) {
+    HxSsmConvPar* p = (HxSsmConvPar*)a;
+    uint32_t c0 = (uint32_t)((uint64_t)p->cc * tid / n);
+    uint32_t c1 = (uint32_t)((uint64_t)p->cc * (tid + 1) / n);
+    for (uint32_t c = c0; c < c1; ++c) {
+        const float* wrow = p->conv_w + (size_t)c * p->dc;
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < p->keep; ++r) acc = acc + p->conv_st[(size_t)r * p->cc + c] * wrow[r];
+        acc = acc + p->mixed[c] * wrow[p->keep];
+        p->conv_out[c] = hx_silu_exact(acc);
+    }
+}
+typedef struct { uint32_t nkh, kd, ds; float eps; float* conv_out; } HxSsmL2Par;
+static void hx_ssm_l2_job(void* a, unsigned tid, unsigned n) {
+    HxSsmL2Par* p = (HxSsmL2Par*)a;
+    uint32_t total = 2u * p->nkh;
+    uint32_t q0 = (uint32_t)((uint64_t)total * tid / n);
+    uint32_t q1 = (uint32_t)((uint64_t)total * (tid + 1) / n);
+    for (uint32_t q = q0; q < q1; ++q) {
+        uint32_t head = q >> 1, block = q & 1u;
+        uint32_t off = block * p->kd + head * p->ds;
+        double ss = 0.0;
+        for (uint32_t i = 0; i < p->ds; ++i) {
+            double v = (double)p->conv_out[off + i];
+            ss = ss + v * v;
+        }
+        float inv = 1.0f / sqrtf((float)ss + p->eps);
+        for (uint32_t i = 0; i < p->ds; ++i) p->conv_out[off + i] = p->conv_out[off + i] * inv;
+    }
+}
+typedef struct { uint32_t ds, nkh, nv, kd; const float* conv_out; float* att;
+                 const float* alpha; const float* beta; const float* norm_w; const float* z;
+                 float q_scale, eps; float* ssm_st; } HxSsmDeltaPar;
+static void hx_ssm_delta_job(void* a, unsigned tid, unsigned n) {
+    HxSsmDeltaPar* p = (HxSsmDeltaPar*)a;
+    for (uint32_t vh = tid; vh < p->nv; vh += n) {
+        uint32_t ds = p->ds, kh = vh % p->nkh;
+        const float* q = p->conv_out + kh * ds;
+        const float* k = p->conv_out + p->kd + kh * ds;
+        const float* v = p->conv_out + 2u * p->kd + vh * ds;
+        float* rowbase = p->ssm_st + (size_t)vh * ds * ds;
+        float* o = p->att + (size_t)vh * ds;
+        float alpha = p->alpha[vh], beta = p->beta[vh];
+        for (uint32_t j = 0; j < ds; ++j) {
+            float* row = rowbase + (size_t)j * ds;
+            float sk = 0.0f;
+            for (uint32_t pp = 0; pp < ds; ++pp) {
+                row[pp] = row[pp] * alpha;
+                sk = sk + row[pp] * k[pp];
+            }
+            float d = (v[j] - sk) * beta;
+            float so = 0.0f;
+            for (uint32_t pp = 0; pp < ds; ++pp) {
+                row[pp] = row[pp] + d * k[pp];
+                so = so + row[pp] * q[pp];
+            }
+            o[j] = so * p->q_scale;
+        }
+        double sum = 0.0;
+        for (uint32_t i = 0; i < ds; ++i) {
+            double t = (double)o[i];
+            sum = sum + t * t;
+        }
+        double mean = sum / (double)ds;
+        float rinv = 1.0f / sqrtf((float)mean + p->eps);
+        uint32_t zoff = vh * ds;
+        for (uint32_t i = 0; i < ds; ++i) {
+            float sig = hx_sigmoid_exact(p->z[zoff + i]);
+            float t1 = o[i] * rinv;
+            float t2 = t1 * p->norm_w[i];
+            o[i] = t2 * sig;
+        }
+    }
+}
 static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t bsize) {
     if (sub == 2u) {
         for (int l = 0; l < 64; ++l) {
@@ -815,67 +919,25 @@ static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t b
     float* conv_out = g_ssm_conv;
     float* att = g_ssm_att;
     uint32_t keep = dc - 1u;
-    for (uint32_t c = 0; c < cc; ++c) {
-        const float* wrow = L->conv_w + (size_t)c * dc;
-        float acc = 0.0f;
-        for (uint32_t r = 0; r < keep; ++r) acc = acc + L->conv_st[(size_t)r * cc + c] * wrow[r];
-        acc = acc + mixed[c] * wrow[keep];
-        conv_out[c] = hx_silu_exact(acc);
+    {
+        HxSsmConvPar cp = { cc, dc, keep, mixed, conv_out, L->conv_w, L->conv_st };
+        if (cc >= 1024u) hex_pool_run(hx_ssm_conv_job, &cp, 4u);
+        else hx_ssm_conv_job(&cp, 0u, 1u);
     }
     if (keep > 0u) {
         if (keep > 1u) __builtin_memmove(L->conv_st, L->conv_st + cc, (size_t)(keep - 1u) * cc * 4u);
         __builtin_memcpy(L->conv_st + (size_t)(keep - 1u) * cc, mixed, (size_t)cc * 4u);
     }
-    for (uint32_t head = 0; head < nkh; ++head) {
-        for (uint32_t block = 0; block < 2u; ++block) {
-            uint32_t off = block * kd + head * ds;
-            double ss = 0.0;
-            for (uint32_t i = 0; i < ds; ++i) {
-                double v = (double)conv_out[off + i];
-                ss = ss + v * v;
-            }
-            float inv = 1.0f / sqrtf((float)ss + eps);
-            for (uint32_t i = 0; i < ds; ++i) conv_out[off + i] = conv_out[off + i] * inv;
-        }
+    {
+        HxSsmL2Par lp = { nkh, kd, ds, eps, conv_out };
+        if (nkh >= 4u) hex_pool_run(hx_ssm_l2_job, &lp, 4u);
+        else hx_ssm_l2_job(&lp, 0u, 1u);
     }
     float q_scale = 1.0f / sqrtf((float)ds);
-    for (uint32_t vh = 0; vh < nv; ++vh) {
-        uint32_t kh = vh % nkh;
-        const float* q = conv_out + kh * ds;
-        const float* k = conv_out + kd + kh * ds;
-        const float* v = conv_out + 2u * kd + vh * ds;
-        float* rowbase = L->ssm_st + (size_t)vh * ds * ds;
-        float* o = att + (size_t)vh * ds;
-        float alpha = alpha_in[vh], beta = beta_in[vh];
-        for (uint32_t j = 0; j < ds; ++j) {
-            float* row = rowbase + (size_t)j * ds;
-            float sk = 0.0f;
-            for (uint32_t p = 0; p < ds; ++p) {
-                row[p] = row[p] * alpha;
-                sk = sk + row[p] * k[p];
-            }
-            float d = (v[j] - sk) * beta;
-            float so = 0.0f;
-            for (uint32_t p = 0; p < ds; ++p) {
-                row[p] = row[p] + d * k[p];
-                so = so + row[p] * q[p];
-            }
-            o[j] = so * q_scale;
-        }
-        double sum = 0.0;
-        for (uint32_t i = 0; i < ds; ++i) {
-            double t = (double)o[i];
-            sum = sum + t * t;
-        }
-        double mean = sum / (double)ds;
-        float rinv = 1.0f / sqrtf((float)mean + eps);
-        uint32_t zoff = vh * ds;
-        for (uint32_t i = 0; i < ds; ++i) {
-            float sig = hx_sigmoid_exact(z[zoff + i]);
-            float t1 = o[i] * rinv;
-            float t2 = t1 * L->norm_w[i];
-            o[i] = t2 * sig;
-        }
+    {
+        HxSsmDeltaPar dp = { ds, nkh, nv, kd, conv_out, att, alpha_in, beta_in, L->norm_w, z, q_scale, eps, L->ssm_st };
+        if (nv >= 4u) hex_pool_run(hx_ssm_delta_job, &dp, 4u);
+        else hx_ssm_delta_job(&dp, 0u, 1u);
     }
     AEEResult r = hexora_npu_dense_matvec(0, slot, att, (int)inner, (float*)(bp + y_off),
         (int)embd, embd, inner, dkind);
@@ -1263,6 +1325,7 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
 
 
 
