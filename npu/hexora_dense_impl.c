@@ -1,4 +1,4 @@
-// Hexora dense HTP kernels (provenance and compatibility: docs/provenance-runtime.md).
+﻿// Hexora dense HTP kernels (provenance and compatibility: docs/provenance-runtime.md).
 // Design inspired by the public MobiInfer HTP architecture (int8 block
 // activation quantization + vrmpy byte dot products, tiled 32x32 weights,
 // f16 per-row scales), reimplemented for Hexora's own tiled formats:
@@ -653,27 +653,30 @@ static void hex_queue_worker(void* arg) {
                 status = 1u;
             } else if (bp && buf.size >= 128u) {
                 if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
-                    const uint32_t xoff = 128u, yoff = 16512u;
-                    if (a >= 6u && a <= 24u && (a % 3u) == 0u && b <= 4096u &&
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    if (a >= 6u && a <= 24u && (a % 3u) == 0u && b <= 16384u &&
                         yoff + (uint64_t)c * 4u <= buf.size) {
                         AEEResult r = hexora_npu_dense_batch(0, (const uint32*)bp, (int)a,
                             (const float*)(bp + xoff), (int)b, (float*)(bp + yoff), (int)c, d);
                         status = (r == AEE_SUCCESS) ? 1u : 0u;
                     }
                 } else if (op == 2u) { // routed_group: slots@0, versions@64, x@128, y@16512
-                    const uint32_t xoff = 128u, yoff = 16512u;
-                    if (a >= 1u && a <= 8u && b <= 4096u &&
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    if (a >= 1u && a <= 8u && b <= 16384u &&
                         yoff + (uint64_t)a * (uint64_t)b * 4u <= buf.size) {
                         AEEResult r = hexora_npu_routed_group(0, (const uint32*)bp, (int)a,
                             (const uint64*)(bp + 64), (int)a, (const float*)(bp + xoff),
                             (int)b, (float*)(bp + yoff), (int)(a * b), b, c);
                         status = (r == AEE_SUCCESS) ? 1u : 0u;
                     }
-                } else if (op == 0u) { // probe echo/marker path
-                    __builtin_memcpy(rsp + 96, bp, 16);
-                    uint32_t mark = 0x4845584fu;
-                    __builtin_memcpy(bp + 16, &mark, 4);
-                    status = 1u;
+                } else if (op == 3u) { // dense_matvec: slot=a, cols=b, rows=c, kind=d
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    if (a < HEXORA_NDENSE_MAP && b >= 32u && b <= 16384u && (b & 31u) == 0u &&
+                        c >= 1u && yoff + (uint64_t)c * 4u <= buf.size) {
+                        AEEResult r = hexora_npu_dense_matvec(0, a, (const float*)(bp + xoff),
+                            (int)b, (float*)(bp + yoff), (int)c, c, b, d);
+                        status = (r == AEE_SUCCESS) ? 1u : 0u;
+                    }
                 }
             }
             uint64_t usecs = 0;
@@ -739,3 +742,4 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+

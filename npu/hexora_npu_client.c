@@ -1,4 +1,4 @@
-// Hexora NPU client: minimal C ABI loaded by the Rust engine (src/npu.rs).
+﻿// Hexora NPU client: minimal C ABI loaded by the Rust engine (src/npu.rs).
 // Routed experts stay in the compact 576-byte layout through all host paths.
 #include <stdint.h>
 #include <stdio.h>
@@ -18,7 +18,7 @@
 #define HEX_RPCMEM_FLAGS 1
 #define HEX_DQ_BYTES (4u * 1024u * 1024u)
 #define HEX_DQ_XOFF 128u
-#define HEX_DQ_YOFF (128u + 16384u)
+#define HEX_DQ_YOFF (128u + 65536u)
 
 static remote_handle64 g_h = 0;
 static int g_open_rc = -1;
@@ -419,6 +419,22 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
     if (handle < 0 || handle >= HEX_DENSE_MAX || g_dense[handle].used != 1) return -1;
     DenseEnt* e = &g_dense[handle];
     if (g_h == 0 && hexora_client_open() != 0) return -2;
+#ifdef HX_DSPQUEUE
+    if (dspqueue_enabled() && e->cols >= 32 && e->cols <= 16384 && (e->cols & 31) == 0) {
+        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)e->rows * sizeof(float);
+        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)e->cols * sizeof(float);
+        if (xneed > need) need = xneed;
+        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)e->cols * sizeof(float));
+            uint8_t rsp[192];
+            if (dq_call(3u, e->dsp_slot, (uint32_t)e->cols, (uint32_t)e->rows,
+                        (uint32_t)e->kind, (uint32_t)need, rsp) == 0) {
+                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)e->rows * sizeof(float));
+                return 0;
+            }
+        }
+    }
+#endif
     return (int)hexora_npu_dense_matvec(g_h, e->dsp_slot, x, e->cols, y, e->rows,
                                         (uint32_t)e->rows, (uint32_t)e->cols, (uint32_t)e->kind);
 }
@@ -717,3 +733,4 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif
+
