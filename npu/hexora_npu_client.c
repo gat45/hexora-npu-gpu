@@ -436,17 +436,27 @@ static void fexp_report(void) {
 #ifdef HX_GROUP_RPC
 static void hx_reset_plan(void);
 #endif
+// A live DSP mapping has one payload for its entire lifetime.
+// On failure quarantine the entry. Never free memory still visible to DSP.
+static int fexp_retire(FEnt* e) {
+    e->valid=0;
+    if (!e->used) return 1;
+    if (e->used==1) {
+        if (hexora_npu_dense_unmap(g_h,e->dsp_slot,e->size)!=0) return 0;
+        e->used=2; // host mapping only
+    }
+    if (fastrpc_munmap(g_domain,e->fd,e->base,(size_t)e->size)!=0) return 0;
+    rpcmem_free(e->base);
+    memset(e,0,sizeof(*e));
+    return 1;
+}
 static void fexp_release_all(void) {
 #ifdef HX_GROUP_RPC
     hx_reset_plan();
 #endif
     for (int i=0;i<HEX_FEXP_POOL;++i) {
         FEnt* e=&g_fexp[i];
-        if (!e->used) continue;
-        (void)hexora_npu_dense_unmap(g_h,e->dsp_slot,e->size);
-        (void)fastrpc_munmap(g_domain,e->fd,e->base,(size_t)e->size);
-        rpcmem_free(e->base);
-        memset(e,0,sizeof(*e));
+        if (!fexp_retire(e)) fprintf(stderr,"HEXORA_FEXP: could not retire slot %d\n",i);
     }
     fexp_capacity=-1; fexp_hits=fexp_misses=fexp_bytes=g_fexp_clock=0;
 }
@@ -499,13 +509,7 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     }
     ++fexp_misses;
     FEnt* e = &g_fexp[pick];
-    e->valid=0;
-    if (e->used && e->size < need) {
-        (void)hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size);
-        (void)fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size);
-        rpcmem_free(e->base);
-        e->used = 0; e->base = 0;
-    }
+    if (!fexp_retire(e)) return -8;
     if (!e->base) {
         uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
         void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);

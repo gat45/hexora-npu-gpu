@@ -39,7 +39,7 @@ int main(void){
  uint32_t ids[8];
  for(int mode=0;mode<4;mode++){
     if(mode==3)setenv("HEXORA_BANK_MIB","2",1);
-    uint64_t baseline=0;
+    uint64_t baseline=0; int original_calls=0;
     for(int pass=0;pass<2;pass++){
       next_slot=0;rpc_count=0;
       setenv("HEXORA_FEXP_SLOTS",pass?"0":(mode==3?"256":"384"),1);
@@ -53,15 +53,19 @@ int main(void){
         for(int r=0;r<8;r++)for(int j=0;j<(pass?32:1);j++)
           assert(y[r*32+j]==(unsigned char)(l+3*ids[r]+j));
       }
-      if(!pass)baseline=fexp_bytes;
+      assert((uint64_t)next_slot==(pass?hx_read_bytes:fexp_bytes)/sizeof w);
+      if(!pass){baseline=fexp_bytes;original_calls=rpc_count+2*next_slot;}
       else {
         assert(rpc_count==480 && hx_groups==480);
         printf("mode=%d LRU_bytes=%llu bank_bytes=%llu reduction=%.3f%% calls=3840->%d\n",
          mode,(unsigned long long)baseline,(unsigned long long)hx_read_bytes,100.0*(1.-(double)hx_read_bytes/baseline),rpc_count);
+        int total=rpc_count+2*next_slot;
+        printf("including one DSP map and unmap per miss through teardown: %d -> %d (%.2f%% fewer)\n",original_calls,total,100.0*(1.-(double)total/original_calls));
         ids[0]=ids[1];assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
         ids[0]=64;assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
       }
       fexp_release_all();
+      for(int i=0;i<1024;i++)assert(!mapping[i]);
     }
  }
  for(int l=0;l<40;l++)unlink(files[l]);

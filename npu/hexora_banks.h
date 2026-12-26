@@ -31,7 +31,7 @@ static int hx_plan(int bytes, int count) {
 }
 
 static int hx_map_entry(FEnt* e,int bytes) {
-    if (e->used) return e->size>=(uint64_t)bytes;
+    if (!fexp_retire(e)) return 0;
     size_t size=((size_t)bytes+8191u)&~(size_t)4095;
     void* ptr=rpcmem_alloc2(HEX_RPCMEM_HEAP,HEX_RPCMEM_FLAGS,size);
     if (!ptr) return 0;

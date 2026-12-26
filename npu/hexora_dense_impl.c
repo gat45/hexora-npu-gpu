@@ -84,7 +84,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_unmap)(remote_handle64 h, uint32 slot, ui
     payload.munmap.dsp_va = (uint64_t)(uintptr_t)g_dense_va[slot];
     payload.munmap.len = g_dense_sz[slot];
     if (HAP_mem_request(&payload) != 0) {
-        (void)HAP_munmap2((void*)g_dense_va[slot], (size_t)g_dense_sz[slot]);
+        if (HAP_munmap2((void*)g_dense_va[slot], (size_t)g_dense_sz[slot]) != 0) return AEE_EFAILED;
     }
     g_dense_va[slot] = 0;
     g_dense_sz[slot] = 0;
