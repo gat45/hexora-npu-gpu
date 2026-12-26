@@ -1491,6 +1491,45 @@ typedef struct {
     int q4k;
 } HxHmxDeqPar;
 
+// Dequantize one 640-byte Q4_K/Q4_0 tiled block (32 rows x 32 cols) into the
+// HMX fp16 weight tile (16 k-pairs x 64 fp16 = 2048 bytes).  Vector path:
+//   unpack bytes -> split nibbles -> interleave into [lo,hi] lane pairs per
+//   row -> int16->fp16 -> scale/bias (fp16) -> store.
+// Derived from the measured HVX primitives (see hmx_probe hvx diag):
+//   Wuh_vunpack_Vub: bytes 0..63 / 64..127 -> u16 lanes in order
+//   Vh_vshuff_Vh: [v0,v32,v1,v33,...] (interleaves halves)
+//   Wh_vshuffoe_VhVh(a,b): lo=[b_even,a_even,...], hi=[b_odd,a_odd,...]
+//   W_vshuff_VVR(x,x,-2): lo=[x0,x0,...,x31,x31], hi=[x32,x32,...,x63,x63]
+static inline void hx_hmx_deq_tile(const uint8_t* src, uint8_t* dst, int q4k) {
+    HVX_Vector sb = *(const HVX_Vector*)(src + 512u);
+    HVX_VectorPair sp = Q6_W_vshuff_VVR(sb, sb, -2);
+    HVX_Vector sdup = Q6_V_lo_W(sp);
+    HVX_Vector bdup;
+    if (q4k) bdup = Q6_V_hi_W(sp);
+    else bdup = Q6_Vhf_vmpy_VhfVhf(sdup, Q6_V_vsplat_R(0x48004800));
+    HVX_Vector nbdup = Q6_Vhf_vfneg_Vhf(bdup);
+    HVX_Vector mask = Q6_V_vsplat_R(0x000f000f);
+    for (uint32_t g = 0; g < 4u; ++g) {
+        HVX_Vector v = *(const HVX_Vector*)(src + g * 128u);
+        HVX_VectorPair uv = Q6_Wuh_vunpack_Vub(v);
+        HVX_Vector us[2] = { Q6_V_lo_W(uv), Q6_V_hi_W(uv) };
+        for (int u = 0; u < 2; ++u) {
+            HVX_Vector lo = Q6_V_vand_VV(us[u], mask);
+            HVX_Vector hi = Q6_Vuh_vlsr_VuhR(us[u], 4);
+            HVX_Vector L = Q6_Vh_vshuff_Vh(lo);
+            HVX_Vector H = Q6_Vh_vshuff_Vh(hi);
+            HVX_VectorPair pr = Q6_Wh_vshuffoe_VhVh(H, L);
+            HVX_Vector oa = Q6_Vhf_vcvt_Vh(Q6_V_lo_W(pr));
+            HVX_Vector ob = Q6_Vhf_vcvt_Vh(Q6_V_hi_W(pr));
+            oa = Q6_Vhf_vmpyacc_VhfVhfVhf(nbdup, oa, sdup);
+            ob = Q6_Vhf_vmpyacc_VhfVhfVhf(nbdup, ob, sdup);
+            HVX_Vector* out = (HVX_Vector*)(dst + ((size_t)g * 4u + (size_t)u * 2u) * 128u);
+            out[0] = oa;
+            out[1] = ob;
+        }
+    }
+}
+
 static void hx_hmx_deq_job(void* a, unsigned tid, unsigned n) {
     HxHmxDeqPar* p = (HxHmxDeqPar*)a;
     uint32_t total = p->nct * p->ndot;
@@ -1499,23 +1538,8 @@ static void hx_hmx_deq_job(void* a, unsigned tid, unsigned n) {
     for (uint32_t t = t0; t < t1; ++t) {
         uint32_t cl = t / p->ndot, kt = t % p->ndot;
         const uint8_t* src = p->W + ((size_t)(p->ct_base + cl) * p->ndot + kt) * 640u;
-        __fp16* dst = (__fp16*)(p->wt + (size_t)(cl * p->ndot + kt) * 2048u);
-        float sf[32], bf[32];
-        for (uint32_t r = 0; r < 32u; ++r) {
-            sf[r] = hx_f16_to_f32_bits((uint16_t)(src[512u + 2u * r] | (src[513u + 2u * r] << 8)));
-            if (p->q4k)
-                bf[r] = hx_f16_to_f32_bits((uint16_t)(src[576u + 2u * r] | (src[577u + 2u * r] << 8)));
-        }
-        for (uint32_t j = 0; j < 512u; ++j) {
-            uint8_t byte = src[j];
-            uint32_t r = j & 31u;
-            float lo = (float)(byte & 15u) * sf[r];
-            float hi = (float)(byte >> 4) * sf[r];
-            if (p->q4k) { lo -= bf[r]; hi -= bf[r]; }
-            else { lo = ((float)(byte & 15u) - 8.0f) * sf[r]; hi = ((float)(byte >> 4) - 8.0f) * sf[r]; }
-            dst[2u * j] = (__fp16)lo;
-            dst[2u * j + 1u] = (__fp16)hi;
-        }
+        uint8_t* dst = p->wt + (size_t)(cl * p->ndot + kt) * 2048u;
+        hx_hmx_deq_tile(src, dst, p->q4k);
     }
 }
 
@@ -1544,15 +1568,20 @@ static int hx_hmx_dense_q4(const uint8_t* W, const float* x, float* y,
     memset(scales, 0, 256u);
     { uint32_t* sp = (uint32_t*)scales; for (int i = 0; i < 32; ++i) sp[i] = 0x00003c00u; }
     asm volatile("bias = mxmem2(%0)" :: "r"((unsigned int)(uintptr_t)scales) : "memory");
+    // Pack activation once: each 32-float chunk becomes [x0,0,x1,0,...] fp16.
+    memset(act, 0, (size_t)act_bytes);
+    {
+        HVX_Vector vz = Q6_V_vzero();
+        for (uint32_t dt = 0; dt < ndot; ++dt) {
+            HVX_Vector xv = HVX_VMEMU(x + (size_t)dt * 32u);
+            HVX_Vector hv = Q6_Vhf_vcvt_VsfVsf(xv, vz);
+            *(HVX_Vector*)(act + (size_t)dt * 1024u) = hv;
+        }
+    }
     uint32_t ct0 = 0;
     while (ct0 < nct_total) {
         uint32_t cur = nct_total - ct0;
         if (cur > chunk_ct) cur = chunk_ct;
-        memset(act, 0, (size_t)act_bytes);
-        for (uint32_t k = 0; k < cols; ++k) {
-            uint32_t dt = k >> 5, kk = k & 31u;
-            act[(size_t)dt * 1024u + kk * 2u] = (__fp16)x[k];
-        }
         HxHmxDeqPar dp = { W, wt, ndot, ct0, cur, is_q4k };
         unsigned want = cur * ndot >= 32u ? 8u : (cur * ndot >= 8u ? 4u : 1u);
         if (want > 1u) hex_pool_run(hx_hmx_deq_job, &dp, want);
@@ -1580,9 +1609,9 @@ static int hx_hmx_dense_q4(const uint8_t* W, const float* x, float* y,
             }
             asm volatile("mxmem(%0, %1):after.hf = acc\n"
                 :: "r"((unsigned int)(uintptr_t)out_tile), "r"(0u) : "memory");
-            uint32_t ybase = (ct0 + cl) * 32u;
-            for (uint32_t nn = 0; nn < 32u; ++nn)
-                y[ybase + nn] = (float)out_tile[nn * 2u];
+            HVX_Vector ot = *(const HVX_Vector*)out_tile;
+            HVX_VectorPair fp = Q6_Wsf_vcvt_Vhf(ot);
+            *(HVX_Vector*)(y + (size_t)(ct0 + cl) * 32u) = Q6_V_lo_W(fp);
         }
         ct0 += cur;
     }
@@ -1591,9 +1620,10 @@ static int hx_hmx_dense_q4(const uint8_t* W, const float* x, float* y,
 }
 
 // ---- First HMX probe (own code): fp16 32x32 tiles in VTCM ----
-// Layout derived from the HMX tile contract (2048-byte tiles):
+// Layout derived from the HMX tile contract (2048-byte tiles, verified on
+// CPH2747 with hmx_probe diag):
 //  activation tile: element(k, m) at fp16 index (m/2)*64 + k*2 + (m%2)
-//  weight tile:     element(k, n) at fp16 index k*32 + n
+//  weight tile:     element(k, n) at fp16 index (k/2)*64 + n*2 + (k%2)
 //  output tile:     element(m, n) at fp16 index (m/2)*64 + n*2 + (m%2)
 // Only row m=0 is used here (single-token matvec).
 static int hx_hmx_probe_pack_run(const float* x, const float* w, float* y,
@@ -1665,6 +1695,46 @@ static int hx_hmx_probe_pack_run(const float* x, const float* w, float* y,
     }
     return 1;
 }
+// ---- HVX permutation probe (own diagnostics) ------------------------------
+// Input: two 128-byte vectors a, b at in[0..255]. Output: up to 1024 bytes.
+static int hx_hvx_probe(const uint8_t* in, uint32_t test, uint8_t* out, uint32_t cap) {
+    if (!in || !out || cap < 2048u) return 0;
+    HVX_Vector a = *(const HVX_Vector*)(in);
+    HVX_Vector b = *(const HVX_Vector*)(in + 128);
+    HVX_Vector v0 = Q6_V_vsplat_R(0), v1 = Q6_V_vsplat_R(0);
+    int nv = 0;
+    switch (test) {
+        case 1: { HVX_VectorPair p = Q6_Wh_vunpack_Vb(a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 2: { v0 = Q6_Vb_vshuffe_VbVb(a, b); v1 = Q6_Vb_vshuffo_VbVb(a, b); nv = 2; break; }
+        case 3: { HVX_VectorPair p = Q6_Wh_vshuffoe_VhVh(a, b); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 4: { HVX_VectorPair p = Q6_Whf_vcvt_Vb(a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 5: { HVX_VectorPair p = Q6_W_vdeal_VVR(b, a, -4); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 6: { v0 = Q6_Vh_vshuffe_VhVh(a, b); v1 = Q6_Vh_vshuffo_VhVh(a, b); nv = 2; break; }
+        case 7: { v0 = Q6_Vhf_vcvt_Vh(a); nv = 1; break; }
+        case 8: { HVX_VectorPair p = Q6_Wuh_vunpack_Vub(a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 9: { v0 = Q6_Vh_vshuff_Vh(a); v1 = Q6_Vb_vshuff_Vb(a); nv = 2; break; }
+        case 10: { HVX_VectorPair p = Q6_Wh_vshuffoe_VhVh(a, a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 11: { HVX_VectorPair p = Q6_Whf_vcvt_Vb(a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 12: { HVX_VectorPair p = Q6_W_vshuff_VVR(b, a, -2); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 13: { HVX_VectorPair p = Q6_W_vshuff_VVR(a, b, -2); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 14: { HVX_VectorPair p = Q6_W_vdeal_VVR(b, a, -2); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 15: { HVX_VectorPair p = Q6_W_vshuff_VVR(a, a, -2); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 16: { v0 = Q6_Vh_vdeal_Vh(a); nv = 1; break; }
+        case 18: { HVX_VectorPred p = Q6_Q_vsetq_R(64); v0 = Q6_V_vmux_QVV(p, a, b); nv = 1; break; }
+        case 19: { v0 = Q6_Vhf_vcvt_VsfVsf(a, b); nv = 1; break; }
+        case 20: { HVX_VectorPair p = Q6_Wsf_vcvt_Vhf(a); v0 = Q6_V_lo_W(p); v1 = Q6_V_hi_W(p); nv = 2; break; }
+        case 100:
+        case 101: {
+            hx_hmx_deq_tile(in, out, test == 100);
+            return 1;
+        }
+        default: return 0;
+    }
+    __builtin_memcpy(out, &v0, 128u);
+    if (nv > 1) __builtin_memcpy(out + 128u, &v1, 128u);
+    return 1;
+}
+
 static volatile int g_hxq_stop = 0;
 static volatile uint64_t g_hxq_id = 0;
 static qurt_thread_t g_hxq_tid;
@@ -1847,6 +1917,13 @@ op4_done: ;
                         (uint64_t)d + (uint64_t)b * 4u <= buf.size) {
                         status = hx_hmx_probe_pack_run((const float*)(bp + 128u),
                             (const float*)(bp + c), (float*)(bp + d), a, b) ? 1u : 0u;
+                    }
+                } else if (op == 11u) { // HVX permutation probe: a=in_len, b=test
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    if (a >= 256u && a <= 1024u &&
+                        (uint64_t)yoff + 2048u <= buf.size &&
+                        (uint64_t)xoff + (uint64_t)a <= yoff) {
+                        status = hx_hvx_probe(bp + xoff, b, bp + yoff, 2048u) ? 1u : 0u;
                     }
                 } else if (op == 9u) { // math probe: n floats -> 4 outputs each
                     const uint32_t xoff = 128u, yoff = 65664u;

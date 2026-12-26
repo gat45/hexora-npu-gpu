@@ -136,6 +136,7 @@ mod imp {
     type HcMixInjFn=unsafe extern "C" fn(c_int,c_int,c_int,*const f32,c_int,c_int,*mut f32,*mut f32)->c_int;
     type MathProbeFn=unsafe extern "C" fn(*const f32,c_int,*mut f32)->c_int;
     type HmxProbeFn=unsafe extern "C" fn(*const f32,c_int,*const f32,c_int,*mut f32)->c_int;
+    type HvxProbeFn=unsafe extern "C" fn(*const u8,c_int,u32,*mut u8)->c_int;
     type GroupSharedFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,c_int,c_int,c_int,*const f32,*mut f32,*mut f32)->c_int;
     type GdnInitFn=unsafe extern "C" fn(c_int,c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32,*const f32,*const f32)->c_int;
     type GdnStepFn=unsafe extern "C" fn(c_int,*const f32,c_int,*const f32,c_int,*const f32,*const f32,c_int,f32,c_int,*mut f32,c_int)->c_int;
@@ -144,7 +145,7 @@ mod imp {
     type AttnInitFn=unsafe extern "C" fn(c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32)->c_int;
     type AttnStepFn=unsafe extern "C" fn(c_int,*const f32,c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32,c_int,f32,c_int,c_int,c_int,c_int,*mut f32)->c_int;
     type AttnResetFn=unsafe extern "C" fn()->c_int;
-    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, gdn_init: Option<GdnInitFn>, gdn_step: Option<GdnStepFn>, gdn_step_fused: Option<GdnStepFusedFn>, gdn_reset: Option<GdnResetFn>, attn_init: Option<AttnInitFn>, attn_step_fused: Option<AttnStepFn>, attn_reset: Option<AttnResetFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, hc_mix_inj: Option<HcMixInjFn>, math_probe: Option<MathProbeFn>, hmx_probe: Option<HmxProbeFn> }
+    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, gdn_init: Option<GdnInitFn>, gdn_step: Option<GdnStepFn>, gdn_step_fused: Option<GdnStepFusedFn>, gdn_reset: Option<GdnResetFn>, attn_init: Option<AttnInitFn>, attn_step_fused: Option<AttnStepFn>, attn_reset: Option<AttnResetFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, hc_mix_inj: Option<HcMixInjFn>, math_probe: Option<MathProbeFn>, hmx_probe: Option<HmxProbeFn>, hvx_probe: Option<HvxProbeFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -183,7 +184,7 @@ mod imp {
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
             OPENED.store(true, Ordering::Release);
-            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), gdn_init: sym(h,b"hexora_client_gdn_init\0"), gdn_step: sym(h,b"hexora_client_gdn_step\0"), gdn_step_fused: sym(h,b"hexora_client_gdn_step_fused\0"), gdn_reset: sym(h,b"hexora_client_gdn_reset\0"), attn_init: sym(h,b"hexora_client_attn_init\0"), attn_step_fused: sym(h,b"hexora_client_attn_step_fused\0"), attn_reset: sym(h,b"hexora_client_attn_reset\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), hc_mix_inj:sym(h,b"hexora_client_hc_mix_inj\0"), math_probe:sym(h,b"hexora_client_math_probe\0"), hmx_probe:sym(h,b"hexora_client_hmx_probe\0") })
+            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), gdn_init: sym(h,b"hexora_client_gdn_init\0"), gdn_step: sym(h,b"hexora_client_gdn_step\0"), gdn_step_fused: sym(h,b"hexora_client_gdn_step_fused\0"), gdn_reset: sym(h,b"hexora_client_gdn_reset\0"), attn_init: sym(h,b"hexora_client_attn_init\0"), attn_step_fused: sym(h,b"hexora_client_attn_step_fused\0"), attn_reset: sym(h,b"hexora_client_attn_reset\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), hc_mix_inj:sym(h,b"hexora_client_hc_mix_inj\0"), math_probe:sym(h,b"hexora_client_math_probe\0"), hmx_probe:sym(h,b"hexora_client_hmx_probe\0"), hvx_probe:sym(h,b"hexora_client_hvx_probe\0") })
         }).as_ref()
     }
 
@@ -345,6 +346,18 @@ mod imp {
         Some(y)
     }
 
+    pub fn hvx_probe(inp: &[u8], test: u32) -> Option<Vec<u8>> {
+        let c = ensure_open()?;
+        let f = c.hvx_probe?;
+        if inp.len() < 256 || inp.len() > 1024 { return None; }
+        // callers pass 640/256-byte inputs; client copies n bytes to the request
+        let mut out = vec![0u8; 2048];
+        let _g = LOCK.lock().ok()?;
+        let rc = unsafe { f(inp.as_ptr(), inp.len() as c_int, test, out.as_mut_ptr()) };
+        if rc != 0 { return None; }
+        Some(out)
+    }
+
     pub fn math_probe(inp: &[f32]) -> Option<Vec<f32>> {
         let c = ensure_open()?;
         let f = c.math_probe?;
@@ -484,6 +497,7 @@ mod imp {
     #[allow(dead_code)]
     pub fn hmx_probe(_:&[f32],_:&[f32],_:usize,_:usize)->Option<Vec<f32>> { None }
     pub fn math_probe(_: &[f32]) -> Option<Vec<f32>> { None }
+    pub fn hvx_probe(_: &[u8], _: u32) -> Option<Vec<u8>> { None }
     pub fn group_shared(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize,_:i32,_:usize,_:usize,_:&[f32]) -> Option<(Vec<f32>, Vec<f32>)> { None }
     pub fn gdn_init(_:usize,_:usize,_:usize,_:usize,_:usize,_:usize,_:usize,_:&[f32],_:&[f32],_:&[f32],_:&[f32])->bool { false }
     pub fn gdn_step_fused(_:usize,_:&[f32],_:usize,_:usize,_:usize,_:usize,_:i32,_:i32,_:i32,_:i32,_:i32,_:f32,_:&mut [f32])->bool { false }
@@ -505,7 +519,7 @@ mod imp {
     pub fn shutdown() {}
 }
 
-pub use imp::{available, shutdown, dense_release, hc_mix, hc_mix_inj, hmx_probe, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file, math_probe, gdn_init, gdn_step, gdn_step_fused, gdn_reset, attn_init, attn_step_fused, attn_reset};
+pub use imp::{available, shutdown, dense_release, hc_mix, hc_mix_inj, hmx_probe, hvx_probe, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file, math_probe, gdn_init, gdn_step, gdn_step_fused, gdn_reset, attn_init, attn_step_fused, attn_reset};
 
 pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
     let v=imp::group(path,layer,layers,ids,stride,x,ff);

@@ -727,6 +727,18 @@ int hexora_client_hmx_probe(const float* x, int k, const float* w, int n, float*
     return 0;
 }
 
+int hexora_client_hvx_probe(const uint8_t* in, int n, uint32_t test, uint8_t* out) {
+    if (!in || !out || n < 256 || n > 1024) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) return -2;
+    uint64_t need = (uint64_t)HEX_DQ_YOFF + 2048u;
+    if (need > HEX_DQ_BYTES || dq_init() != 0) return -3;
+    memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, in, (size_t)n);
+    uint8_t rsp[192];
+    if (dq_call(11u, (uint32_t)n, test, 0u, 0u, (uint32_t)need, rsp) != 0) return -4;
+    memcpy(out, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, 2048u);
+    return 0;
+}
+
 int hexora_client_math_probe(const float* in, int n, float* out) {
     if (!in || !out || n < 1 || n > 4096) return -1;
     if (g_h == 0 && hexora_client_open() != 0) return -2;
