@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <hexora_npu.h>
 #include <remote.h>
 #include <rpcmem.h>
@@ -68,8 +69,10 @@ int hexora_client_open(void) {
     return 0;
 }
 
+static void fexp_release_all(void);
 void hexora_client_close(void) {
     if (g_h != 0) {
+        fexp_release_all();
         hexora_npu_close(g_h);
         g_h = 0;
     }
@@ -389,13 +392,14 @@ int hexora_client_dense_count(void) {
 // slots (576-byte hexagon-tiled-v1 tiles, no host padding copy), then
 // dense_ffn576. Falls back to buffered pread if O_DIRECT is refused.
 // ---------------------------------------------------------------------------
-#define HEX_FEXP_POOL 128
+#define HEX_FEXP_POOL 512
 typedef struct {
     void* base;
     int fd;
     uint64_t size;
     uint32_t dsp_slot;
-    char path[256];
+    struct stat identity;
+    int valid;
     long long off;
     int bytes;
     uint64_t stamp;
@@ -403,6 +407,44 @@ typedef struct {
 } FEnt;
 static FEnt g_fexp[HEX_FEXP_POOL];
 static uint64_t g_fexp_clock = 0;
+static uint64_t fexp_hits, fexp_misses, fexp_bytes;
+static int fexp_capacity = -1;
+static int fexp_profile;
+static void fexp_init(void) {
+    if (fexp_capacity >= 0) return;
+    fexp_capacity = 0; /* safe default: single staging slot, no retention */
+    const char* value = getenv("HEXORA_FEXP_SLOTS");
+    if (value && *value) {
+        char* end = NULL; long n = strtol(value, &end, 10);
+        if (end != value && !*end && n >= 1 && n <= HEX_FEXP_POOL) fexp_capacity = (int)n;
+    }
+    const char* profile = getenv("HEXORA_FEXP_PROFILE");
+    fexp_profile = profile && strcmp(profile,"1") == 0;
+}
+static int same_file(const struct stat* a, const struct stat* b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+        a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+        a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+        a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+static void fexp_report(void) {
+    if (fexp_profile && (fexp_hits+fexp_misses)%320u == 0)
+        fprintf(stderr,"HEXORA_FEXP hits=%llu misses=%llu read_bytes=%llu slots=%d\n",
+            (unsigned long long)fexp_hits,(unsigned long long)fexp_misses,
+            (unsigned long long)fexp_bytes,fexp_capacity);
+}
+static void fexp_release_all(void) {
+    for (int i=0;i<HEX_FEXP_POOL;++i) {
+        FEnt* e=&g_fexp[i];
+        if (!e->used) continue;
+        (void)hexora_npu_dense_unmap(g_h,e->dsp_slot,e->size);
+        (void)fastrpc_munmap(g_domain,e->fd,e->base,(size_t)e->size);
+        rpcmem_free(e->base);
+        memset(e,0,sizeof(*e));
+    }
+    fexp_capacity=-1; fexp_hits=fexp_misses=fexp_bytes=g_fexp_clock=0;
+}
+
 
 static int g_direct_state = 0;
 static int fexp_read(const char* path, void* base, int bytes, long long off) {
@@ -431,15 +473,27 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     uint64_t bpt = (uint64_t)(embd / 32) * (uint64_t)(ff / 32);
     if (bpt > INT_MAX / (3u * 576u) || (uint64_t)bytes != bpt * 3u * 576u) return -2;
     uint64_t need = (uint64_t)bytes + 4096u;
-    for (int i = 0; i < HEX_FEXP_POOL; ++i) {
-        FEnt* e = &g_fexp[i];
-        if (0 && e->used && e->off == off && e->bytes == bytes && strcmp(e->path, path) == 0) {
-            e->stamp = ++g_fexp_clock;
-            return (int)hexora_npu_dense_ffn576(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
-        }
-    }
+    fexp_init();
+    struct stat before, after;
+    int cacheable = fexp_capacity > 0;
+    if (cacheable && (stat(path,&before)!=0 || !S_ISREG(before.st_mode) ||
+        (uint64_t)off > (uint64_t)before.st_size || (uint64_t)bytes > (uint64_t)before.st_size-(uint64_t)off)) return -7;
     int pick = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i=0;i<fexp_capacity;++i) {
+        FEnt* e=&g_fexp[i];
+        if (e->valid && e->off==off && e->bytes==bytes && same_file(&before,&e->identity)) {
+            e->stamp=++g_fexp_clock; ++fexp_hits; fexp_report();
+            int rc=(int)hexora_npu_dense_ffn576(g_h,e->dsp_slot,x,embd,y,embd,(uint32_t)embd,(uint32_t)ff);
+            if (rc) e->valid=0;
+            return rc;
+        }
+        if (!e->valid) { if (oldest != 0) { pick=i; oldest=0; } }
+        else if (oldest!=0 && e->stamp<oldest) { oldest=e->stamp; pick=i; }
+    }
+    ++fexp_misses;
     FEnt* e = &g_fexp[pick];
+    e->valid=0;
     if (e->used && e->size < need) {
         (void)hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size);
         (void)fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size);
@@ -459,13 +513,14 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     }
     if (fexp_read(path, e->base, bytes, off) != 0) {
         /* Mapping remains allocated; never mark it free while retaining base. */
-        e->off = -1; e->bytes = 0; e->path[0] = 0;
+        e->off = -1; e->bytes = 0;
         return -7;
     }
+    fexp_bytes += (uint64_t)bytes; fexp_report();
+    if (cacheable && (stat(path,&after)!=0 || !same_file(&before,&after))) return -7;
     dense_flush_range(e->base, (size_t)bytes);
-    strncpy(e->path, path, sizeof(e->path) - 1);
-    e->path[sizeof(e->path) - 1] = 0;
     e->off = off; e->bytes = bytes; e->stamp = ++g_fexp_clock;
     int rc = (int)hexora_npu_dense_ffn576(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
+    if (!rc && cacheable) { e->identity=before; e->valid=1; }
     return rc == 0 ? 0 : rc;
 }

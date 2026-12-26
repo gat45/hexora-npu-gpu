@@ -281,7 +281,7 @@ fn main() {
                 }
                 prompt.push_str("<|im_start|>assistant\n");
             }
-            let ids = model.tokenizer.encode(&prompt, false);
+            let ids = match model.tokenizer.try_encode(&prompt, false) { Ok(v) => v, Err(e) => { send(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))); continue; } };
             if ids.is_empty() {
                 send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}");
                 continue;
@@ -310,7 +310,7 @@ fn main() {
                 for step in 0..max_tokens {
                     let next = sample(&logits, temperature, top_p, seed);
                     seed = seed.wrapping_add(1);
-                    if next == model.tokenizer.eos_id { break; }
+                    if model.tokenizer.is_eog(next) { break; }
                     out_ids.push(next);
                     let full = model.tokenizer.decode(&out_ids);
                     if full.len() > sent_len && full.is_char_boundary(sent_len) {
@@ -346,7 +346,7 @@ fn main() {
             for step in 0..max_tokens {
                 let next = sample(&logits, temperature, top_p, seed);
                 seed = seed.wrapping_add(1);
-                if next == model.tokenizer.eos_id { break; }
+                if model.tokenizer.is_eog(next) { break; }
                 out_ids.push(next);
                 if step + 1 < max_tokens {
                     match model.forward_token(next) {

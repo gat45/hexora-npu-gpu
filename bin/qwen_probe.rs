@@ -61,7 +61,7 @@ fn main() {
     println!("TOKENIZER_OK vocab={} merges_present={} eos={} pad={} specials={}",
         tok.vocab_size(), g.get("tokenizer.ggml.merges").is_some(), tok.eos_id, tok.pad_id, tok.special_tokens.len());
     let chat = Tokenizer::chatml(Some("Tu es un assistant concis."), &prompt_text);
-    let ids = tok.encode(&chat, false);
+    let ids = tok.try_encode(&chat, false).unwrap_or_else(|e| { eprintln!("TOKENIZE_FAIL {e}"); std::process::exit(1); });
     let decoded = tok.decode(&ids);
     let roundtrip = decoded == chat;
     let mut preview_ids = String::new();

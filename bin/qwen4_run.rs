@@ -60,12 +60,16 @@ fn main() {
     let mut max_new: usize = 8;
     let mut temperature: f32 = 0.0;
     let mut top_p: f32 = 0.95;
+    let mut ctx: usize = 1024;
+    let mut tokenizer_only = false;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
             "--token" if i + 1 < args.len() => { token = args[i + 1].parse().unwrap_or(token); i += 2; }
             "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap_or(1); i += 2; }
             "--prompt" if i + 1 < args.len() => { prompt = Some(args[i + 1].clone()); i += 2; }
+            "--ctx" if i + 1 < args.len() => { ctx = args[i+1].parse().expect("invalid --ctx"); i += 2; }
+            "--tokenizer-only" => { tokenizer_only = true; i += 1; }
             "--chat" => { chat = true; i += 1; }
             "--max-new" if i + 1 < args.len() => { max_new = args[i + 1].parse().unwrap_or(8); i += 2; }
             "--temperature" if i + 1 < args.len() => { temperature = args[i + 1].parse().unwrap_or(0.0); i += 2; }
@@ -73,8 +77,19 @@ fn main() {
             _ => i += 1,
         }
     }
+    if tokenizer_only {
+        let prompt = prompt.as_deref().expect("--tokenizer-only requires --prompt");
+        let text = if chat { moteur::Tokenizer::chatml(None, prompt) } else { prompt.to_owned() };
+        let g = moteur::gguf::Gguf::open(model_path).expect("GGUF metadata");
+        let tok = moteur::Tokenizer::from_gguf(&g).expect("tokenizer metadata");
+        let ids = tok.try_encode(&text, false).expect("tokenizer encoding");
+        println!("QWEN4_TOKENIZER model={:?} pre={:?} vocab={} eos={}", g.str("tokenizer.ggml.model"), g.str("tokenizer.ggml.pre"), tok.vocab_size(), tok.eos_id);
+        println!("QWEN4_PROMPT_IDS {:?}", ids);
+        println!("QWEN4_ROUNDTRIP {}", tok.decode(&ids) == text);
+        return;
+    }
     let t0 = Instant::now();
-    let mut m = match Qwen4Model::new(model_path, experts_dir, 1024) {
+    let mut m = match Qwen4Model::new(model_path, experts_dir, ctx) {
         Ok(m) => m,
         Err(e) => { eprintln!("QWEN4_OPEN_FAIL {e}"); std::process::exit(1); }
     };
@@ -83,8 +98,10 @@ fn main() {
 
     if let Some(ptext) = prompt {
         let text = if chat { moteur::Tokenizer::chatml(None, &ptext) } else { ptext };
-        let ids = m.tokenizer.encode(&text, false);
+        let ids = m.tokenizer.try_encode(&text, false).unwrap_or_else(|e| { eprintln!("QWEN4_TOKENIZER_FAIL {e}"); std::process::exit(1); });
         if ids.is_empty() { eprintln!("QWEN4_EMPTY_PROMPT"); std::process::exit(1); }
+        println!("QWEN4_PROMPT_IDS {:?}", ids);
+        if ids.len().saturating_add(max_new) > ctx { eprintln!("prompt + generation exceeds --ctx"); std::process::exit(1); }
         let tp = Instant::now();
         let mut logits = Vec::new();
         for &id in &ids {
@@ -99,17 +116,21 @@ fn main() {
         let mut out_ids = Vec::new();
         let mut seed = 42u64;
         for step in 0..max_new {
+            let hash = logits.iter().fold(0xcbf29ce484222325u64, |h,v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
+            println!("QWEN4_LOGITS step={step} hash={hash:016x} finite={}", logits.iter().all(|v| v.is_finite()));
             let next = sample(&logits, temperature, top_p, seed);
             seed = seed.wrapping_add(1);
-            if next == m.tokenizer.eos_id { println!("QWEN4_EOS step={step}"); break; }
+            if m.tokenizer.is_eog(next) { println!("QWEN4_EOS step={step}"); break; }
             out_ids.push(next);
             let txt = m.tokenizer.token_text(next).unwrap_or("?");
             println!("QWEN4_GEN_TOKEN step={step} id={next} text={:?}", txt);
             if step + 1 < max_new {
+                let td = Instant::now();
                 logits = match m.forward_token(next) {
                     Ok(v) => v,
                     Err(e) => { println!("QWEN4_DECODE_FAIL {e}"); std::process::exit(1); }
                 };
+                println!("QWEN4_DECODE_STEP step={} ms={:.3}", step+1, td.elapsed().as_secs_f64()*1000.0);
             }
         }
         println!("QWEN4_GEN_OK tokens={} text={:?}", out_ids.len(), m.tokenizer.decode(&out_ids));

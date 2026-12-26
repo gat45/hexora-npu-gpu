@@ -2,7 +2,7 @@ name: q4-adaptive
 on:
   pull_request:
   push:
-    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime"]
+    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime", "fix/tokenizer-hvx-precision"]
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -18,3 +18,8 @@ jobs:
           /tmp/hx-layout
           cc -O1 -fsanitize=undefined -std=c11 tests/provenance_layout_test.c -o /tmp/hx-layout-ubsan
           /tmp/hx-layout-ubsan
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off tests/q8_prepare_test.c -o /tmp/hx-q8
+          /tmp/hx-q8
+          cc -O1 -fsanitize=undefined -std=c11 -fno-fast-math tests/q8_prepare_test.c -o /tmp/hx-q8-ub
+          /tmp/hx-q8-ub
