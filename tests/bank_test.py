@@ -7,6 +7,12 @@ prefix=mock.split('prefix=r"""')[1].split('"""')[0]
 src=(root/'npu/hexora_npu_client.c').read_text()
 section=src[src.index('#define HEX_FEXP_POOL'):]
 prefix+=r"""
+static int direct_attempts;
+static int test_open(const char* path,int flags){
+    if (flags&O_DIRECT){++direct_attempts;errno=EFAULT;return -1;}
+    return open(path,flags);
+}
+#define open test_open
 #define HX_GROUP_RPC 1
 typedef uint64_t uint64;
 static int rpc_count;
@@ -50,7 +56,7 @@ int main(void){
     if(mode>=3)setenv("HEXORA_BANK_MIB","2",1);
     uint64_t baseline=0; int original_calls=0;
     for(int pass=0;pass<2;pass++){
-      next_slot=0;rpc_count=0;
+      next_slot=0;rpc_count=0;direct_attempts=0;
       setenv("HEXORA_FEXP_SLOTS",pass?"0":(mode>=3?"256":"384"),1);
       for(int t=0;t<12;t++)for(int l=0;l<40;l++){
         for(int r=0;r<8;r++) ids[r]=(mode==0 || mode==3 || mode==5)?r:mode==1?(r==0?8+t:r-1):(t*8+r)%64;
@@ -79,6 +85,7 @@ int main(void){
         ids[0]=ids[1];assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
         ids[0]=64;assert(hexora_client_group(files[0],0,40,ids,8,sizeof w,x,32,32,y)!=0);
       }
+      assert(direct_attempts==(pass?0:1));
       fexp_release_all();
       for(int i=0;i<1024;i++)assert(!mapping[i]);
       for(int i=0;i<HX_HISTORY;i++)assert(!hx_recent[i].fd_plus_one);

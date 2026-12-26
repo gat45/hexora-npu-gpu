@@ -360,7 +360,9 @@ static int fexp_retire(FEnt* e) {
     return 1;
 }
 static FEnt compact_staging;
+static int g_direct_state;
 static void fexp_release_all(void) {
+    g_direct_state=0;
     if (!fexp_retire(&compact_staging)) fprintf(stderr,"HEXORA: staging unmap failed\n");
 #ifdef HX_GROUP_RPC
     hx_reset_plan();
@@ -373,23 +375,35 @@ static void fexp_release_all(void) {
 }
 
 
-static int g_direct_state = 0;
+// A permanent direct-I/O rejection on rpcmem should cost one probe per
+// session. Never serve a partial result. Group reads use buffered I/O.
 static int fexp_read(const char* path, void* base, int bytes, long long off) {
-    int fd = open(path, O_RDONLY | O_DIRECT);
-    if (fd >= 0) {
-        ssize_t r = pread(fd, base, (size_t)bytes, (off_t)off);
-        close(fd);
-        if (r == (ssize_t)bytes) {
-            if (g_direct_state == 0) { g_direct_state = 1; fprintf(stderr, "HEXORA_DENSE: expert pool O_DIRECT actif (base=%p off=%lld)\n", base, off); }
-            return 0;
+    if (g_direct_state>=0) {
+        int fd=open(path,O_RDONLY|O_DIRECT);
+        int err=errno;
+        if (fd>=0) {
+            ssize_t n;
+            do { n=pread(fd,base,(size_t)bytes,(off_t)off); } while (n<0 && errno==EINTR);
+            err=n<0?errno:0;
+            close(fd);
+            if (n==bytes) { g_direct_state=1; return 0; }
         }
-        if (g_direct_state == 0) { g_direct_state = -1; fprintf(stderr, "HEXORA_DENSE: O_DIRECT refuse errno=%d align=%llu r=%d -> pread bufferise\n", errno, (unsigned long long)((uintptr_t)base & 4095u), (int)r); }
-    } else if (g_direct_state == 0) { g_direct_state = -1; fprintf(stderr, "HEXORA_DENSE: open O_DIRECT errno=%d -> pread bufferise\n", errno); }
-    fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    ssize_t r = pread(fd, base, (size_t)bytes, (off_t)off);
+        if (err==EFAULT || err==EINVAL || err==EOPNOTSUPP) {
+            g_direct_state=-1;
+            if (fexp_profile) fprintf(stderr,"HEXORA_FEXP direct_disabled errno=%d\n",err);
+        }
+    }
+    int fd=open(path,O_RDONLY);
+    if (fd<0) return -1;
+    int have=0;
+    while (have<bytes) {
+        ssize_t n=pread(fd,(char*)base+have,(size_t)(bytes-have),(off_t)off+have);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) break;
+        have+=(int)n;
+    }
     close(fd);
-    return r == (ssize_t)bytes ? 0 : -2;
+    return have==bytes?0:-2;
 }
 
 static int compact_map(FEnt* e,uint64_t need) {
@@ -424,7 +438,7 @@ int hexora_client_ffn(const void* w,int wlen,const float* x,int embd,int ff,floa
 int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
                                   const float* x, int embd, int ff, float* y) {
     if (g_h == 0 && hexora_client_open() != 0) return -1;
-    if (!path || !x || !y || off < 0 || bytes <= 0 || embd <= 0 || ff <= 0) return -2;
+    if (!path || !x || !y || off < 0 || bytes <= 0 || off>LLONG_MAX-bytes || embd <= 0 || ff <= 0) return -2;
     if ((embd & 31) || (ff & 31)) return -2;
     uint64_t bpt = (uint64_t)(embd / 32) * (uint64_t)(ff / 32);
     if (bpt > INT_MAX / (3u * 576u) || (uint64_t)bytes != bpt * 3u * 576u) return -2;
