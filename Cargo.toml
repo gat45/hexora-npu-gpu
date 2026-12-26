@@ -33,8 +33,5 @@ path = "bin/stream_probe.rs"
 [[bin]]
 name = "q4_tiled_ref"
 path = "bin/q4_tiled_ref.rs"
-[[bin]]
-name = "qsa_long_probe"
-path = "bin/qsa_long_probe.rs"
 
 
