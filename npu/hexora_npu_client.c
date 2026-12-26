@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <hexora_npu.h>
 #include <remote.h>
 #include <rpcmem.h>
@@ -425,9 +426,10 @@ static int fexp_read(const char* path, void* base, int bytes, long long off) {
 int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
                                   const float* x, int embd, int ff, float* y) {
     if (g_h == 0 && hexora_client_open() != 0) return -1;
-    if (!path || bytes <= 0 || embd <= 0 || ff <= 0) return -2;
+    if (!path || !x || !y || off < 0 || bytes <= 0 || embd <= 0 || ff <= 0) return -2;
     if ((embd & 31) || (ff & 31)) return -2;
-    uint32_t bpt = (uint32_t)(embd / 32) * (uint32_t)(ff / 32);
+    uint64_t bpt = (uint64_t)(embd / 32) * (uint64_t)(ff / 32);
+    if (bpt > INT_MAX / (3u * 576u) || (uint64_t)bytes != bpt * 3u * 576u) return -2;
     uint64_t need = (uint64_t)bytes + 4096u;
     for (int i = 0; i < HEX_FEXP_POOL; ++i) {
         FEnt* e = &g_fexp[i];
@@ -456,7 +458,8 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
         e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
     }
     if (fexp_read(path, e->base, bytes, off) != 0) {
-        e->used = 0;
+        /* Mapping remains allocated; never mark it free while retaining base. */
+        e->off = -1; e->bytes = 0; e->path[0] = 0;
         return -7;
     }
     dense_flush_range(e->base, (size_t)bytes);
@@ -464,6 +467,5 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     e->path[sizeof(e->path) - 1] = 0;
     e->off = off; e->bytes = bytes; e->stamp = ++g_fexp_clock;
     int rc = (int)hexora_npu_dense_ffn576(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
-    (void)bpt;
     return rc == 0 ? 0 : rc;
 }

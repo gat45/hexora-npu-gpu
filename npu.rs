@@ -105,7 +105,7 @@ mod imp {
 
     pub fn tiled_ffn(w: &[u8], x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
-        if embd == 0 || ff == 0 { return Err("dimensions nulles".into()); }
+        if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || w.len() > i32::MAX as usize { return Err("dimensions expert invalides".into()); }
         let need = embd.checked_mul(ff).and_then(|v| v.checked_div(32)).and_then(|v| v.checked_mul(18)).and_then(|v| v.checked_mul(3))
             .ok_or_else(|| "taille expert overflow".to_string())?;
         if w.len() < need { return Err(format!("poids expert {} < {}", w.len(), need)); }
@@ -118,6 +118,10 @@ mod imp {
         if rc != 0 {
             FAILS.fetch_add(1, Ordering::Relaxed);
             return Err(format!("hexora_client_ffn rc={rc}"));
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie NPU non finie".into());
         }
         Ok(y)
     }
@@ -132,7 +136,7 @@ mod imp {
     pub fn dense_register(ty: u32, rows: usize, cols: usize, src: &[u8]) -> Result<i32, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.dense_reg { Some(f) => f, None => return Err("client sans dense_register".into()) };
-        if rows == 0 || cols == 0 { return Err("dimensions nulles".into()); }
+        if rows == 0 || cols == 0 || rows > i32::MAX as usize || cols > i32::MAX as usize || src.len() > i32::MAX as usize { return Err("dimensions invalides".into()); }
         let _g = LOCK.lock().map_err(|_| "verrou NPU empoisonne".to_string())?;
         let rc = unsafe {
             (f)(ty as c_int, rows as c_int, cols as c_int, src.as_ptr() as *const c_void, src.len() as c_int)
@@ -145,7 +149,9 @@ mod imp {
     pub fn tiled_ffn_file(path: &str, off: u64, bytes: usize, x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.exp_file { Some(f) => f, None => return Err("client sans expert_file_ffn".into()) };
-        if embd == 0 || ff == 0 || bytes == 0 { return Err("dimensions nulles".into()); }
+        if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || bytes > i32::MAX as usize || off > i64::MAX as u64 { return Err("dimensions expert invalides".into()); }
+        let need = embd.checked_mul(ff).and_then(|v| (v / 32).checked_mul(54)).ok_or("taille expert overflow")?;
+        if bytes != need { return Err("taille expert fichier invalide".into()); }
         let cp = match CString::new(path) { Ok(c) => c, Err(_) => return Err("chemin invalide".into()) };
         let mut y = vec![0.0f32; embd];
         let _g = LOCK.lock().map_err(|_| "verrou NPU empoisonne".to_string())?;
@@ -154,6 +160,10 @@ mod imp {
             (f)(cp.as_ptr(), off as i64, bytes as c_int, x.as_ptr(), embd as c_int, ff as c_int, y.as_mut_ptr())
         };
         if rc != 0 { FAILS.fetch_add(1, Ordering::Relaxed); return Err(format!("hexora_client_expert_file_ffn rc={rc}")); }
+        if y.iter().any(|v| !v.is_finite()) {
+            FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie NPU non finie".into());
+        }
         Ok(y)
     }
 
@@ -168,6 +178,10 @@ mod imp {
         if rc != 0 {
             DENSE_FAILS.fetch_add(1, Ordering::Relaxed);
             return Err(format!("hexora_client_dense_matvec rc={rc}"));
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            DENSE_FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie dense NPU non finie".into());
         }
         DENSE_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(y)

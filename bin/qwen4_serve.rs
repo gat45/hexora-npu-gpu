@@ -242,9 +242,12 @@ fn main() {
         let body = &buf[he..buf.len().min(he + content_len)];
         if let Ok(required) = std::env::var("MOTEUR_API_KEY") {
             if !required.is_empty() {
-                let head_l = head.to_lowercase();
-                let ok = head_l.contains(&format!("authorization: bearer {}", required.to_lowercase()))
-                    || head_l.contains(&format!("x-api-key: {}", required.to_lowercase()));
+                let ok = head.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(name,val)| {
+                    let val = val.trim();
+                    if name.eq_ignore_ascii_case("x-api-key") { return val == required; }
+                    if !name.eq_ignore_ascii_case("authorization") { return false; }
+                    val.split_once(' ').is_some_and(|(scheme,token)| scheme.eq_ignore_ascii_case("bearer") && token.trim() == required)
+                });
                 if !ok {
                     send(&mut stream, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}");
                     continue;
@@ -252,7 +255,7 @@ fn main() {
             }
         }
         if method == "GET" && (path == "/health" || path == "/v1/health") {
-            send(&mut stream, "200 OK", "{\"status\":\"ok\"}");
+            send(&mut stream, "200 OK", "{\"status\":\"ok\",\"engine\":\"hexora\",\"tool_protocol\":\"text\",\"max_tokens\":128}");
         } else if method == "GET" && path == "/v1/models" {
             let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"hexora\"}}]}}", json_escape(&model_id));
             send(&mut stream, "200 OK", &b);

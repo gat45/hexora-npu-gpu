@@ -1,4 +1,4 @@
-// Hexora dense HTP kernels (original implementation).
+// Hexora dense HTP kernels (provenance and compatibility: docs/provenance-runtime.md).
 // Design inspired by the public MobiInfer HTP architecture (int8 block
 // activation quantization + vrmpy byte dot products, tiled 32x32 weights,
 // f16 per-row scales), reimplemented for Hexora's own tiled formats:
@@ -144,10 +144,10 @@ static void dense_quantize_x(const float* __restrict x, Q8XBlock* qb, uint32 nk)
     HVX_Vector _v1 = *(const HVX_Vector*)(_t + 128u); \
     HVX_Vector _v2 = *(const HVX_Vector*)(_t + 256u); \
     HVX_Vector _v3 = *(const HVX_Vector*)(_t + 384u); \
-    HVX_VectorPair _w0 = unpack_4bit_x2(_v0, mask_h4); \
-    HVX_VectorPair _w1 = unpack_4bit_x2(_v1, mask_h4); \
-    HVX_VectorPair _w2 = unpack_4bit_x2(_v2, mask_h4); \
-    HVX_VectorPair _w3 = unpack_4bit_x2(_v3, mask_h4); \
+    HVX_VectorPair _w0 = hx_unpack_row_words(_v0); \
+    HVX_VectorPair _w1 = hx_unpack_row_words(_v1); \
+    HVX_VectorPair _w2 = hx_unpack_row_words(_v2); \
+    HVX_VectorPair _w3 = hx_unpack_row_words(_v3); \
     HVX_Vector _sa = Q6_Vw_vrmpy_VubRb(Q6_V_lo_W(_w0), a0); \
     _sa = Q6_Vw_vrmpyacc_VwVubRb(_sa, Q6_V_hi_W(_w0), b0); \
     _sa = Q6_Vw_vrmpyacc_VwVubRb(_sa, Q6_V_lo_W(_w1), a1); \
@@ -179,14 +179,13 @@ static int dense_matvec_q4_seq(const uint8_t* __restrict W, const float* __restr
     Q8XBlock* qb = (Q8XBlock*)malloc((size_t)nk * sizeof(Q8XBlock));
     if (!qb) return 0;
     dense_quantize_x(x, qb, nk);
-    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     uint8_t __attribute__((aligned(128))) lo_tab[128];
     for (int i = 0; i < 64; ++i) lo_tab[i] = 0xFF;
     for (int i = 64; i < 128; ++i) lo_tab[i] = 0;
     HVX_Vector mask_lo64 = *(const HVX_Vector*)lo_tab;
     HVX_Vector one_h = Q6_Vh_vsplat_R(0x3c00);
     uint32 ct = 0;
-    for (; ct + 4u <= nct; ct += 4u) {
+    for (; hx_full_four_tiles(ct, rows); ct += 4u) {
         HVX_Vector acc0 = Q6_V_vzero(), acc1 = Q6_V_vzero(), acc2 = Q6_V_vzero(), acc3 = Q6_V_vzero();
         for (uint32 kt = 0; kt < nk; ++kt) {
             const int8_t* q = qb[kt].q;
@@ -277,7 +276,7 @@ static int dense_matvec_q6k_seq(const uint8_t* __restrict W, const float* __rest
     for (int i = 64; i < 128; ++i) lo_tab[i] = 0;
     HVX_Vector mask_lo64 = *(const HVX_Vector*)lo_tab;
     uint32 ct = 0;
-    for (; ct + 4u <= nct; ct += 4u) {
+    for (; hx_full_four_tiles(ct, rows); ct += 4u) {
         HVX_Vector acc0 = Q6_V_vzero(), acc1 = Q6_V_vzero(), acc2 = Q6_V_vzero(), acc3 = Q6_V_vzero();
         for (uint32 kt = 0; kt < nk; ++kt) {
             const int8_t* q = qb[kt].q;
@@ -380,7 +379,7 @@ static void hex_pool_init(void) {
         if (prio > 200) prio = 200;
         qurt_thread_attr_set_priority(&attr, prio);
         int err = qurt_thread_create(&g_wpool_tid[i], &attr, hex_worker_main, (void*)(uintptr_t)(i + 1));
-        if (err != 0) break;
+        if (err != 0) { free(g_wpool_stack[i]); g_wpool_stack[i] = 0; break; }
         g_wpool_total++;
     }
 }
@@ -392,7 +391,8 @@ static void hex_pool_run(void (*fn)(void*, unsigned, unsigned), void* arg, unsig
     if (n <= 1) { fn(arg, 0, 1); return; }
     g_wpool_fn = fn; g_wpool_arg = arg;
     __atomic_store_n(&g_wpool_n, n, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_wpool_done, (int)n, __ATOMIC_RELAXED);
+    /* Every awakened worker, including inactive workers, acknowledges this generation. */
+    __atomic_store_n(&g_wpool_done, g_wpool_total, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_wpool_gen, 1, __ATOMIC_RELEASE);
     qurt_futex_wake((void*)&g_wpool_gen, (int)(g_wpool_total - 1));
     fn(arg, 0, n);
@@ -406,6 +406,7 @@ typedef struct {
     const uint8_t* W; const float* x; float* y;
     uint32_t rows, cols, nk, nct;
     int offset, has_bias;
+    int failed;
 } HexPar;
 
 static void q4_job(void* a, unsigned tid, unsigned n) {
@@ -417,7 +418,7 @@ static void q4_job(void* a, unsigned tid, unsigned n) {
     uint32_t rem = p->rows - row0;
     uint32_t cap = (c1 - c0) * 32u;
     if (rem > cap) rem = cap;
-    dense_matvec_q4_seq(p->W + (size_t)c0 * p->nk * 640u, p->x, p->y + row0, rem, p->cols, p->offset, p->has_bias);
+    if (!dense_matvec_q4_seq(p->W + (size_t)c0 * p->nk * 640u, p->x, p->y + row0, rem, p->cols, p->offset, p->has_bias)) __atomic_store_n(&p->failed, 1, __ATOMIC_RELAXED);
 }
 
 static void q6_job(void* a, unsigned tid, unsigned n) {
@@ -429,7 +430,7 @@ static void q6_job(void* a, unsigned tid, unsigned n) {
     uint32_t rem = p->rows - row0;
     uint32_t cap = (c1 - c0) * 32u;
     if (rem > cap) rem = cap;
-    dense_matvec_q6k_seq(p->W + (size_t)c0 * p->nk * 1152u, p->x, p->y + row0, rem, p->cols);
+    if (!dense_matvec_q6k_seq(p->W + (size_t)c0 * p->nk * 1152u, p->x, p->y + row0, rem, p->cols)) __atomic_store_n(&p->failed, 1, __ATOMIC_RELAXED);
 }
 
 static void e576_job(void* a, unsigned tid, unsigned n) {
@@ -441,16 +442,16 @@ static void e576_job(void* a, unsigned tid, unsigned n) {
     uint32_t rem = p->rows - row0;
     uint32_t cap = (c1 - c0) * 32u;
     if (rem > cap) rem = cap;
-    dense_matvec_expert576_seq(p->W + (size_t)c0 * p->nk * 576u, p->x, p->y + row0, rem, p->cols);
+    if (!dense_matvec_expert576_seq(p->W + (size_t)c0 * p->nk * 576u, p->x, p->y + row0, rem, p->cols)) __atomic_store_n(&p->failed, 1, __ATOMIC_RELAXED);
 }
 
 static int dense_matvec_q4_hvx(const uint8_t* W, const float* x, float* y, uint32 rows, uint32 cols, int offset, int has_bias) {
     if ((cols & 31u) || cols == 0 || rows == 0) return 0;
     uint32 nct = (rows + 31u) >> 5;
     if (nct >= 8 && (uint64_t)rows * cols >= 262144u) {
-        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.offset = offset; p.has_bias = has_bias;
+        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.failed = 0; p.offset = offset; p.has_bias = has_bias;
         hex_pool_run(q4_job, &p, nct < 4u ? nct : 4u);
-        return 1;
+        return !__atomic_load_n(&p.failed, __ATOMIC_RELAXED);
     }
     return dense_matvec_q4_seq(W, x, y, rows, cols, offset, has_bias);
 }
@@ -459,9 +460,9 @@ static int dense_matvec_q6k_hvx(const uint8_t* W, const float* x, float* y, uint
     if ((cols & 31u) || cols == 0 || rows == 0) return 0;
     uint32 nct = (rows + 31u) >> 5;
     if (nct >= 8 && (uint64_t)rows * cols >= 262144u) {
-        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.offset = 0; p.has_bias = 0;
+        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.failed = 0; p.offset = 0; p.has_bias = 0;
         hex_pool_run(q6_job, &p, nct < 4u ? nct : 4u);
-        return 1;
+        return !__atomic_load_n(&p.failed, __ATOMIC_RELAXED);
     }
     return dense_matvec_q6k_seq(W, x, y, rows, cols);
 }
@@ -470,9 +471,9 @@ static int dense_matvec_expert576_hvx(const uint8_t* W, const float* x, float* y
     if ((cols & 31u) || cols == 0 || rows == 0) return 0;
     uint32 nct = (rows + 31u) >> 5;
     if (nct >= 8 && (uint64_t)rows * cols >= 262144u) {
-        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.offset = 0; p.has_bias = 0;
+        HexPar p; p.W = W; p.x = x; p.y = y; p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct; p.failed = 0; p.offset = 0; p.has_bias = 0;
         hex_pool_run(e576_job, &p, nct < 4u ? nct : 4u);
-        return 1;
+        return !__atomic_load_n(&p.failed, __ATOMIC_RELAXED);
     }
     return dense_matvec_expert576_seq(W, x, y, rows, cols);
 }
@@ -481,7 +482,10 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, c
                                                float* y, int yLen, uint32 rows, uint32 cols, uint32 kind) {
     (void)h;
     if (slot >= HEXORA_NDENSE_MAP || !g_dense_va[slot] || !x || !y) return AEE_EBADPARM;
-    if (xLen < (int)cols || yLen < (int)rows) return AEE_EBADPARM;
+    uint64_t required;
+    if (kind > 2 || xLen < 0 || yLen < 0 || (uint32_t)xLen < cols || (uint32_t)yLen < rows ||
+        !hx_tile_bytes(rows, cols, kind == 2 ? 1152u : 640u, 1, &required) ||
+        required > g_dense_sz[slot]) return AEE_EBADPARM;
     const uint8_t* W = g_dense_va[slot];
     int ok = 0;
     if (kind == 0) ok = dense_matvec_q4_hvx(W, x, y, rows, cols, 0, 1);
@@ -496,28 +500,32 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn)(remote_handle64 h, uint32 slot, cons
     (void)h;
     if (slot >= HEXORA_NDENSE_MAP || !g_dense_va[slot] || !x || !y) return AEE_EBADPARM;
     if (!embd || !ff || (embd & 31u) || (ff & 31u)) return AEE_EBADPARM;
-    if (xLen < (int)embd || yLen < (int)embd) return AEE_EBADPARM;
+    if (xLen < 0 || yLen < 0 || (uint32_t)xLen < embd || (uint32_t)yLen < embd) return AEE_EBADPARM;
     const uint8_t* W = g_dense_va[slot];
-    uint64_t bpt = (uint64_t)(embd >> 5) * (ff >> 5) * 640u;
+    uint64_t required;
+    if (!hx_tile_bytes(ff, embd, 640, 3, &required) || required > g_dense_sz[slot]) return AEE_EBADPARM;
+    uint64_t bpt = required / 3u;
     float* gate = (float*)malloc((size_t)ff * sizeof(float));
     float* up = (float*)malloc((size_t)ff * sizeof(float));
     float* act = (float*)malloc((size_t)ff * sizeof(float));
     if (!gate || !up || !act) { free(gate); free(up); free(act); return AEE_ENOMEMORY; }
-    dense_matvec_q4_hvx(W, x, gate, ff, embd, 8, 0);
-    dense_matvec_q4_hvx(W + bpt, x, up, ff, embd, 8, 0);
-    for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
-    dense_matvec_q4_hvx(W + 2u * bpt, act, y, embd, ff, 8, 0);
+    int ok = dense_matvec_q4_hvx(W, x, gate, ff, embd, 8, 0) &&
+             dense_matvec_q4_hvx(W + bpt, x, up, ff, embd, 8, 0);
+    if (ok) {
+        for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
+        ok = dense_matvec_q4_hvx(W + 2u * bpt, act, y, embd, ff, 8, 0);
+    }
     free(gate); free(up); free(act);
-    return AEE_SUCCESS;
+    return ok ? AEE_SUCCESS : AEE_EFAILED;
 }
 // Expert 576-byte tile matvec (hexagon-tiled-v1 on disk): unaligned HVX
 // loads, no padding copy, Q4_0 (offset 8, no bias).
 #define DENSE_Q4U_STEP(TILE, ACC) do { \
     const uint8_t* _t = (TILE); \
-    HVX_VectorPair _w0 = unpack_4bit_x2(HVX_VMEMU(_t + 0u), mask_h4); \
-    HVX_VectorPair _w1 = unpack_4bit_x2(HVX_VMEMU(_t + 128u), mask_h4); \
-    HVX_VectorPair _w2 = unpack_4bit_x2(HVX_VMEMU(_t + 256u), mask_h4); \
-    HVX_VectorPair _w3 = unpack_4bit_x2(HVX_VMEMU(_t + 384u), mask_h4); \
+    HVX_VectorPair _w0 = hx_unpack_row_words(HVX_VMEMU(_t + 0u)); \
+    HVX_VectorPair _w1 = hx_unpack_row_words(HVX_VMEMU(_t + 128u)); \
+    HVX_VectorPair _w2 = hx_unpack_row_words(HVX_VMEMU(_t + 256u)); \
+    HVX_VectorPair _w3 = hx_unpack_row_words(HVX_VMEMU(_t + 384u)); \
     HVX_Vector _sa = Q6_Vw_vrmpy_VubRb(Q6_V_lo_W(_w0), a0); \
     _sa = Q6_Vw_vrmpyacc_VwVubRb(_sa, Q6_V_hi_W(_w0), b0); \
     _sa = Q6_Vw_vrmpyacc_VwVubRb(_sa, Q6_V_lo_W(_w1), a1); \
@@ -529,7 +537,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn)(remote_handle64 h, uint32 slot, cons
     HVX_Vector _vs = Q6_Vw_vadd_VwVw(_sa, _sb); \
     _vs = Q6_Vw_vsub_VwVw(_vs, off8); \
     HVX_Vector _vf = Q6_Vsf_equals_Vw(_vs); \
-    HVX_Vector _scm = Q6_V_vand_VV(HVX_VMEMU(_t + 512u), mask_lo64); \
+    HVX_Vector _scm = Q6_V_vand_VV(hx_load_scale64(_t + 512u), mask_lo64); \
     HVX_Vector _scale = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(_scm), dsc)); \
     (ACC) = Q6_Vsf_vadd_VsfVsf((ACC), Q6_Vsf_vmpy_VsfVsf(_vf, _scale)); \
 } while (0)
@@ -543,13 +551,12 @@ static int dense_matvec_expert576_seq(const uint8_t* __restrict W, const float* 
     Q8XBlock* qb = (Q8XBlock*)malloc((size_t)nk * sizeof(Q8XBlock));
     if (!qb) return 0;
     dense_quantize_x(x, qb, nk);
-    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     uint8_t __attribute__((aligned(128))) lo_tab[128];
     for (int i = 0; i < 64; ++i) lo_tab[i] = 0xFF;
     for (int i = 64; i < 128; ++i) lo_tab[i] = 0;
     HVX_Vector mask_lo64 = *(const HVX_Vector*)lo_tab;
     uint32 ct = 0;
-    for (; ct + 4u <= nct; ct += 4u) {
+    for (; hx_full_four_tiles(ct, rows); ct += 4u) {
         HVX_Vector acc0 = Q6_V_vzero(), acc1 = Q6_V_vzero(), acc2 = Q6_V_vzero(), acc3 = Q6_V_vzero();
         for (uint32 kt = 0; kt < nk; ++kt) {
             const int8_t* q = qb[kt].q;
@@ -603,9 +610,11 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
     (void)h;
     if (slot >= HEXORA_NDENSE_MAP || !g_dense_va[slot] || !x || !y) return AEE_EBADPARM;
     if (!embd || !ff || (embd & 31u) || (ff & 31u)) return AEE_EBADPARM;
-    if (xLen < (int)embd || yLen < (int)embd) return AEE_EBADPARM;
+    if (xLen < 0 || yLen < 0 || (uint32_t)xLen < embd || (uint32_t)yLen < embd) return AEE_EBADPARM;
     const uint8_t* W = g_dense_va[slot];
-    uint64_t bpt = (uint64_t)(embd >> 5) * (ff >> 5) * 576u;
+    uint64_t required;
+    if (!hx_tile_bytes(ff, embd, 576, 3, &required) || required > g_dense_sz[slot]) return AEE_EBADPARM;
+    uint64_t bpt = required / 3u;
     qurt_mem_cache_clean((qurt_addr_t)0, (qurt_size_t)0,
                          QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
     {
@@ -618,10 +627,12 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
     float* up = (float*)malloc((size_t)ff * sizeof(float));
     float* act = (float*)malloc((size_t)ff * sizeof(float));
     if (!gate || !up || !act) { free(gate); free(up); free(act); return AEE_ENOMEMORY; }
-    dense_matvec_expert576_hvx(W, x, gate, ff, embd);
-    dense_matvec_expert576_hvx(W + bpt, x, up, ff, embd);
-    for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
-    dense_matvec_expert576_hvx(W + 2u * bpt, act, y, embd, ff);
+    int ok = dense_matvec_expert576_hvx(W, x, gate, ff, embd) &&
+             dense_matvec_expert576_hvx(W + bpt, x, up, ff, embd);
+    if (ok) {
+        for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
+        ok = dense_matvec_expert576_hvx(W + 2u * bpt, act, y, embd, ff);
+    }
     free(gate); free(up); free(act);
-    return AEE_SUCCESS;
+    return ok ? AEE_SUCCESS : AEE_EFAILED;
 }

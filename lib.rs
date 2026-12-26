@@ -1,5 +1,5 @@
-//! Clean-room inference-engine core for ToRc/Hexora. Implemented in Rust from
-//! observed interfaces and behavior; no code copied from the MobiInfer binaries.
+//! Rust inference engine for ToRc/Hexora. GGUF and HTP interoperability uses
+//! published formats; historical adaptations and limits are recorded in docs/provenance-runtime.md.
 
 mod adaptive_q4;
 mod expert_trace;

@@ -102,6 +102,10 @@ impl WeightStore {
                             }
                             let rel = (num / den.max(1e-30)).sqrt();
                             eprintln!("HEXORA_NPU_DENSE_CHECK {name} ty={} rows={rows} cols={cols} rel={rel:.3e} max={mx:.3e}", crate::quant::type_name(ty));
+                            if !yc.iter().zip(&y).all(|(a,b)| a.to_bits() == b.to_bits()) {
+                                crate::npu::note_fallback();
+                                return Ok(yc);
+                            }
                         }
                         return Ok(y);
                     }

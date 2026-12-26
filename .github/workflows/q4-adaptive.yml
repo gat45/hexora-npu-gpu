@@ -2,7 +2,7 @@ name: q4-adaptive
 on:
   pull_request:
   push:
-    branches: ['feat/adaptive-q4-inkling']
+    branches: ["feat/adaptive-q4-inkling", "fix/provenance-runtime"]
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -13,3 +13,8 @@ jobs:
       - run: |
           cc -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off npu/q4_adaptive.c tests/q4_adaptive_bench.c -o /tmp/q4
           /tmp/q4
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror tests/provenance_layout_test.c -o /tmp/hx-layout
+          /tmp/hx-layout
+          cc -O1 -fsanitize=undefined -std=c11 tests/provenance_layout_test.c -o /tmp/hx-layout-ubsan
+          /tmp/hx-layout-ubsan

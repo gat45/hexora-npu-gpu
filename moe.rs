@@ -61,6 +61,13 @@ pub fn moe_block(
         } else {
             experts.ffn(ex, xn)?
         };
+        let y = if npu_ready && std::env::var("HEXORA_NPU_EXPERT_CHECK").ok().as_deref() == Some("1") {
+            let reference = experts.ffn(ex, xn)?;
+            if y.len() != reference.len() || !y.iter().zip(&reference).all(|(a,b)| a.to_bits() == b.to_bits()) {
+                crate::npu::note_fallback();
+                reference
+            } else { y }
+        } else { y };
         if y.len() != e { return Err(format!("expert {ex}: output {} != {e}", y.len())); }
         for i in 0..e { out[i] += wt * y[i]; }
     }
