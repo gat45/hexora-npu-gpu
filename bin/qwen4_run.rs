@@ -7,6 +7,7 @@
 use moteur::qwen4_model::Qwen4Model;
 use std::path::Path;
 use std::time::Instant;
+use std::io::Write;
 
 fn sample(logits: &[f32], temperature: f32, top_p: f32, seed: u64) -> u32 {
     if temperature <= 0.0 {
@@ -62,6 +63,7 @@ fn main() {
     let mut top_p: f32 = 0.95;
     let mut ctx: usize = 1024;
     let mut tokenizer_only = false;
+    let mut logits_dir: Option<std::path::PathBuf> = None;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -69,6 +71,7 @@ fn main() {
             "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap_or(1); i += 2; }
             "--prompt" if i + 1 < args.len() => { prompt = Some(args[i + 1].clone()); i += 2; }
             "--ctx" if i + 1 < args.len() => { ctx = args[i+1].parse().expect("invalid --ctx"); i += 2; }
+            "--logits-dir" if i + 1 < args.len() => { logits_dir = Some(args[i+1].clone().into()); i += 2; }
             "--tokenizer-only" => { tokenizer_only = true; i += 1; }
             "--chat" => { chat = true; i += 1; }
             "--max-new" if i + 1 < args.len() => { max_new = args[i + 1].parse().unwrap_or(8); i += 2; }
@@ -113,11 +116,19 @@ fn main() {
         let pms = tp.elapsed().as_millis().max(1);
         println!("QWEN4_PREFILL_OK prompt_tokens={} ms={} tok_s={:.3}",
             ids.len(), pms, ids.len() as f64 * 1000.0 / pms as f64);
+        if let Some(dir) = &logits_dir { std::fs::create_dir(dir).expect("--logits-dir must be a new directory"); }
         let mut out_ids = Vec::new();
         let mut seed = 42u64;
         for step in 0..max_new {
             let hash = logits.iter().fold(0xcbf29ce484222325u64, |h,v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
             println!("QWEN4_LOGITS step={step} hash={hash:016x} finite={}", logits.iter().all(|v| v.is_finite()));
+            if let Some(dir) = &logits_dir {
+                let file = std::fs::OpenOptions::new().write(true).create_new(true)
+                    .open(dir.join(format!("{step:06}.f32le"))).expect("new logits file");
+                let mut out = std::io::BufWriter::new(file);
+                for v in &logits { out.write_all(&v.to_bits().to_le_bytes()).expect("write logits"); }
+                out.flush().expect("flush logits");
+            }
             let next = sample(&logits, temperature, top_p, seed);
             seed = seed.wrapping_add(1);
             if m.tokenizer.is_eog(next) { println!("QWEN4_EOS step={step}"); break; }

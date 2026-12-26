@@ -23,3 +23,4 @@ jobs:
           /tmp/hx-q8
           cc -O1 -fsanitize=undefined -std=c11 -fno-fast-math tests/q8_prepare_test.c -o /tmp/hx-q8-ub
           /tmp/hx-q8-ub
+      - run: python3 tests/fexp_host_mock.py

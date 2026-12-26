@@ -8,6 +8,7 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument("baseline",type=Path); p.add_argument("candidate",type=Path)
 p.add_argument("--min-tokens",type=int,default=64)
+p.add_argument("--baseline-logits",type=Path); p.add_argument("--candidate-logits",type=Path)
 a=p.parse_args()
 def read(path):
     s=path.read_text()
@@ -24,6 +25,19 @@ for name,x,y in zip(("prompt IDs","generated IDs","logit hashes"),old,new):
     if name!="logit hashes" and x!=y: raise SystemExit(f"FAIL: {name} differ")
     if name=="logit hashes" and x!=y: raise SystemExit("FAIL: logit fingerprints differ; dump full logits and investigate")
 print("PASS: prompt IDs, output IDs, finite logit fingerprints identical")
+if bool(a.baseline_logits)!=bool(a.candidate_logits): p.error("provide both logits directories")
+if a.baseline_logits:
+    x=sorted(a.baseline_logits.glob("*.f32le")); y=sorted(a.candidate_logits.glob("*.f32le"))
+    expected_names=[f"{step:06}.f32le" for step,_,_ in old[2]]
+    assert [f.name for f in x]==expected_names==[f.name for f in y], "incomplete logits dumps"
+    values=0
+    for f,g in zip(x,y):
+        b,c=f.read_bytes(),g.read_bytes()
+        assert len(b)>0 and len(b)%4==0 and b==c, f"full logit mismatch {f.name}"
+        values+=len(b)//4
+    print(f"PASS: {values} full FP32 logits bitwise identical")
+else:
+    print("NOTE: checksum screening only; provide both --*-logits directories for exact comparison")
 t0=statistics.mean(old[3]);t1=statistics.mean(new[3])
 print(f"baseline {t0:.3f} ms/token {1000/t0:.3f} tok/s; candidate {t1:.3f} ms/token {1000/t1:.3f} tok/s")
 print(f"time reduction {100*(1-t1/t0):.2f}% ; throughput gain {100*(t0/t1-1):.2f}%")
