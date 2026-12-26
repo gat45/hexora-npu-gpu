@@ -32,4 +32,10 @@ QWEN4_RUN_DONE
     invoke(True,*args)
     (right/"000001.f32le").write_bytes(raw[:-1]);invoke(False,*args)
     (right/"000001.f32le").write_bytes(struct.pack("<ff",1,3));invoke(False,*args)
-    print("oracle: 2 positive cases and 10 rejection cases passed")
+    invoke(False,"--require-forecast")
+    fc=s.replace("groups=2","groups=80")+"QWEN4_FORECAST enabled=true calls=78 errors=0\n"
+    b.write_text(fc);invoke(True,"--require-forecast")
+    for field in ["calls=77 errors=0","calls=78 errors=1","calls=0 errors=0"]:
+        b.write_text(fc.replace("calls=78 errors=0",field))
+        invoke(False,"--require-forecast")
+    print("oracle: 3 positive cases and 14 rejection cases passed")

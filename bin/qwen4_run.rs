@@ -56,6 +56,12 @@ fn report_npu(require: bool) {
        (bad!=0 || batches==0 || (moteur::npu::flag("HEXORA_DMA") && dma!=batches)) {
         eprintln!("Requested dense execution incomplete");std::process::exit(1);
     }
+    let (forecasts,failures)=moteur::npu::forecast_stats();
+    let router=moteur::npu::flag("HEXORA_ROUTER_AHEAD");
+    println!("QWEN4_FORECAST enabled={router} calls={forecasts} errors={failures}");
+    if require && router && (forecasts==0 || failures!=0) {
+        eprintln!("Forecast incomplete");std::process::exit(1);
+    }
     let (groups,errors)=moteur::npu::group_stats();
     println!("QWEN4_BANK groups={groups} errors={errors}");
     if require && moteur::npu::group_requested() && (groups==0 || errors!=0) {
