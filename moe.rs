@@ -56,15 +56,52 @@ pub fn moe_block(
     crate::expert_trace::record(layer, &routes);
     crate::prof::add(&crate::prof::MOE_TOPK, ti);
 
-    // 2. routed experts (weighted sum)
+    // 2. shared expert gate/up + activation (independent of routing, so the
+    // down projection can be queued with the routed experts in one opbatch).
+    let ti = std::time::Instant::now();
+    let sh_gate_w = ws.tensor_f32(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
+    if sh_gate_w.len() != e { return Err(format!("shexp gate vector {} != {e}", sh_gate_w.len())); }
+    let mut dot = 0.0f64;
+    for i in 0..e { dot += sh_gate_w[i] as f64 * xn[i] as f64; }
+    let shared_gate = sigmoid(dot as f32);
+    let [gate, up] = if let (Some(g), Some(u)) = (gate, up) {
+        [g, u]
+    } else {
+        ws.projections([
+            format!("{p}.ffn_gate_shexp.weight"),
+            format!("{p}.ffn_up_shexp.weight"),
+        ],xn)?
+    };
+    // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
+    let shared_ff = gate.len();
+    if shared_ff == 0 || up.len() != shared_ff {
+        return Err(format!("shared expert shape {} / {} mismatch", gate.len(), up.len()));
+    }
+    let mut act = vec![0.0f32; shared_ff];
+    for i in 0..shared_ff { act[i] = silu(gate[i]) * up[i]; }
+    crate::prof::add(&crate::prof::MOE_SHARED, ti);
+
+    // 3. routed experts (weighted sum) + shared down in one DSP opbatch
     let mut out = vec![0.0f32; e];
     let npu_ready = crate::npu::available();
     let ti = std::time::Instant::now();
+    let mut sh_done: Option<Vec<f32>> = None;
     let grouped = if npu_ready && crate::npu::group_requested() {
         let ids:Vec<u32>=routes.iter().map(|r| r.0 as u32).collect();
         let layers=ws.gguf.str("general.architecture")
             .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
-        crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff)
+        let mut gs = None;
+        if crate::npu::env_flag("HEXORA_OPBATCH", true) {
+            if let Some(h) = ws.dense_handle(&format!("{p}.ffn_down_shexp.weight")) {
+                if let Some((gr, sh)) = crate::npu::routed_group_shared(
+                    &experts.path_str(), layer, layers as usize, &ids, experts.expert_stride(),
+                    xn, expert_ff, h, shared_ff, e, &act) {
+                    sh_done = Some(sh);
+                    gs = Some(gr);
+                }
+            }
+        }
+        gs.or_else(|| crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff))
     } else {None};
     crate::prof::add(&crate::prof::MOE_GROUP, ti);
     let ti = std::time::Instant::now();
@@ -105,28 +142,11 @@ pub fn moe_block(
 
     crate::prof::add(&crate::prof::MOE_REST, ti);
     let ti = std::time::Instant::now();
-    // 3. shared expert with sigmoid gate
-    let sh_gate_w = ws.tensor_f32(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
-    if sh_gate_w.len() != e { return Err(format!("shexp gate vector {} != {e}", sh_gate_w.len())); }
-    let mut dot = 0.0f64;
-    for i in 0..e { dot += sh_gate_w[i] as f64 * xn[i] as f64; }
-    let shared_gate = sigmoid(dot as f32);
-    let [gate, up] = if let (Some(g), Some(u)) = (gate, up) {
-        [g, u]
-    } else {
-        ws.projections([
-            format!("{p}.ffn_gate_shexp.weight"),
-            format!("{p}.ffn_up_shexp.weight"),
-        ],xn)?
+    // 4. shared expert down (already computed by the opbatch when available)
+    let sh = match sh_done {
+        Some(v) => v,
+        None => ws.matvec(&format!("{p}.ffn_down_shexp.weight"), &act)?,
     };
-    // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
-    let shared_ff = gate.len();
-    if shared_ff == 0 || up.len() != shared_ff {
-        return Err(format!("shared expert shape {} / {} mismatch", gate.len(), up.len()));
-    }
-    let mut act = vec![0.0f32; shared_ff];
-    for i in 0..shared_ff { act[i] = silu(gate[i]) * up[i]; }
-    let sh = ws.matvec(&format!("{p}.ffn_down_shexp.weight"), &act)?;
     if sh.len() != e { return Err(format!("shared down {} != {e}", sh.len())); }
     for i in 0..e { out[i] += shared_gate * sh[i]; }
     crate::prof::add(&crate::prof::MOE_SHARED, ti);

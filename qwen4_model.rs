@@ -140,10 +140,11 @@ impl Qwen4Model {
         let mut down_pre: Option<Vec<f32>> = None;
         let mut inj_pre: Option<Vec<f32>> = None;
         if let Some(iname) = inject_name {
-            // Opt-in only: the small inject matvec is exact on CPU (rows<hc),
-            // while the DSP batch path quantizes x to Q8 like the other dense
-            // kernels, so enabling this changes logits slightly.
-            if crate::npu::flag("HEXORA_HC_BATCH") && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+            // Batch the inject vector with the down projection in one request.
+            // Small Q4_K tensors (rows < 32) use a DSP exact-f32 dot kernel
+            // (kind 4) that matches the host row_dot bit for bit, so this
+            // preserves the logits while removing the CPU matvec.
+            if crate::npu::env_flag("HEXORA_HC_BATCH", true) && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
                 let names = [format!("{prefix}_down.weight"), iname.to_string()];
                 if let Some([dn, ij]) = self.ws.try_batch(&names, &xn) {
                     if ij.len() == hc { inj_pre = Some(ij); down_pre = Some(dn); }

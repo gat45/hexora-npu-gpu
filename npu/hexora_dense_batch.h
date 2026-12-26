@@ -63,6 +63,14 @@ static int hx_stream(HxTransfer* t,const uint8_t* w,const Q8XBlock* q,
                      float* y,uint32 rows,uint32 cols,uint32 kind) {
     uint64_t stride=(uint64_t)(cols/32u)*(kind==2?1152u:640u);
     if (!stride || stride>HX_HALF_BYTES) return 0;
+    // Small whole matrix (<= 2 MiB VTCM): one DMA and one HVX pool dispatch
+    // instead of several chunk dispatches.
+    uint64_t total=(uint64_t)((rows+31u)/32u)*stride;
+    if (total <= 2u*HX_HALF_BYTES) {
+        hx_start(t,t->mem,w,(unsigned)total);
+        if (!hx_wait(t)) return 0;
+        return hx_project(t->mem,q,y,rows,cols,kind);
+    }
     unsigned tiles=HX_HALF_BYTES/(unsigned)stride;
     if (tiles>=4) tiles-=tiles%4;
     unsigned chunk=tiles*32u;
@@ -95,8 +103,9 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_batch)(remote_handle64 h,const uint32* pl
     for (int j=0;j<words;j+=3) {
         uint32 s=plan[j],r=plan[j+1],k=plan[j+2];
         uint64_t bytes;
-        if (s>=HEXORA_NDENSE_MAP || !g_dense_va[s] || k>3 || r>left) return AEE_EBADPARM;
+        if (s>=HEXORA_NDENSE_MAP || !g_dense_va[s] || k>4 || r>left) return AEE_EBADPARM;
         if (k==3) bytes=(uint64_t)r*(uint64_t)cols*4u;
+        else if (k==4) bytes=(uint64_t)r*(uint64_t)(cols/256u)*144u;
         else if (!hx_tile_bytes(r,cols,k==2?1152:640,1,&bytes)) return AEE_EBADPARM;
         if (bytes>g_dense_sz[s] || bytes>UINT32_MAX) return AEE_EBADPARM;
         left-=r;
@@ -111,6 +120,8 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_batch)(remote_handle64 h,const uint32* pl
         uint32 r=plan[j+1],k=plan[j+2];
         if (k==3) {
             ok=dense_matvec_f32_any((const float*)w,x,results,r,cols);
+        } else if (k==4) {
+            ok=dense_matvec_q4k_exact_f32(w,x,results,r,cols);
         } else {
             ok=t?hx_stream(t,w,q,results,r,cols,k):hx_project(w,q,results,r,cols,k);
         }

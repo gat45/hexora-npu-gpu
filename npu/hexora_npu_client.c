@@ -385,14 +385,15 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     if (!src || len <= 0 || rows <= 0 || cols <= 0 || (cols & 31)) return -101;
     int kind = -1;
     int tile_bytes = 0;
-    if (ty == 12) { kind = 0; tile_bytes = 640; }
+    if (ty == 12) { if (rows < 32) { kind = 4; tile_bytes = 0; } else { kind = 0; tile_bytes = 640; } }
     else if (ty == 2) { kind = 1; tile_bytes = 640; }
     else if (ty == 14) { kind = 2; tile_bytes = 1152; }
     else if (ty == 0) { kind = 3; tile_bytes = 4; }
     else return -102;
-    if ((kind == 0 || kind == 2) && (cols % 256)) return -103;
+    if ((kind == 0 || kind == 2 || kind == 4) && (cols % 256)) return -103;
     uint64_t expected;
     if (kind == 3) expected = (uint64_t)(unsigned)rows * (unsigned)cols * 4u;
+    else if (kind == 4) expected = (uint64_t)(unsigned)rows * (unsigned)(cols / 256) * 144u;
     else {
         unsigned block = kind == 1 ? 32u : 256u;
         unsigned encoded = kind == 1 ? 18u : kind == 0 ? 144u : 210u;
@@ -405,13 +406,16 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     uint32_t nk = (uint32_t)(cols / 32);
     uint32_t nct = ((uint32_t)rows + 31u) / 32u;
     uint64_t bytes = kind == 3 ? (uint64_t)rows * (uint64_t)cols * 4u
+                    : kind == 4 ? (uint64_t)rows * (uint64_t)(cols / 256) * 144u
                                : (uint64_t)nct * nk * (uint64_t)tile_bytes;
     uint64_t alloc = (bytes + 128u + 4095u) & ~(uint64_t)4095u;
     if (alloc < bytes || alloc > (uint64_t)SIZE_MAX - 4096u) return -110;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
     if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed (live=%llu)\n", (unsigned long long)alloc, (unsigned long long)g_dense_bytes); return -105; }
     memset(base, 0, (size_t)alloc);
-    if (kind == 3) {
+    if (kind == 4) {
+        memcpy(base, src, (size_t)rows * (size_t)(cols / 256) * 144u);
+    } else if (kind == 3) {
         const float* s = (const float*)src;
         float* d = (float*)base;
         if ((rows & 31) == 0) {

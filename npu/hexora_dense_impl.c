@@ -507,6 +507,83 @@ static int dense_matvec_f32_any(const float* W, const float* x, float* y, uint32
     }
     return 1;
 }
+// Exact f32 dot for the small row-count Q4_K tensors (HC inject vectors):
+// row-major GGUF blocks, f32 accumulation order identical to the host
+// reference (row_dot in src/quant.rs), so batching it with the HC down
+// matvec keeps bit-identical outputs.
+#pragma clang fp contract(off)
+static float hx_f16_to_f32_bits(uint16_t h) {
+    uint32_t sign = (uint32_t)((h >> 15) & 1u);
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1fu);
+    uint32_t frac = (uint32_t)(h & 0x3ffu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (frac == 0u) bits = sign << 31;
+        else {
+            uint32_t e = 127u - 15u + 1u;
+            uint32_t f = frac;
+            while ((f & 0x400u) == 0u) { f <<= 1; e -= 1u; }
+            f &= 0x3ffu;
+            bits = (sign << 31) | (e << 23) | (f << 13);
+        }
+    } else if (exp == 0x1fu) {
+        bits = (sign << 31) | (0xffu << 23) | (frac << 13);
+    } else {
+        bits = (sign << 31) | ((exp + 127u - 15u) << 23) | (frac << 13);
+    }
+    float f;
+    __builtin_memcpy(&f, &bits, 4);
+    return f;
+}
+static int dense_matvec_q4k_exact_f32(const uint8_t* __restrict W, const float* __restrict x,
+                                      float* __restrict y, uint32 rows, uint32 cols) {
+    if (!rows || !cols || (cols & 255u)) return 0;
+    uint32 blocks = cols >> 8;
+    size_t row_bytes = (size_t)blocks * 144u;
+    for (uint32 r = 0; r < rows; ++r) {
+        const uint8_t* row = W + (size_t)r * row_bytes;
+        float acc = 0.0f;
+        for (uint32 b = 0; b < blocks; ++b) {
+            const uint8_t* blk = row + (size_t)b * 144u;
+            float d = hx_f16_to_f32_bits((uint16_t)(blk[0] | (blk[1] << 8)));
+            float dmin = hx_f16_to_f32_bits((uint16_t)(blk[2] | (blk[3] << 8)));
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qs = blk + 16;
+            float sc[8], mn[8];
+            for (int j = 0; j < 8; ++j) {
+                uint32_t s, m;
+                if (j < 4) { s = scales[j] & 63u; m = scales[j + 4] & 63u; }
+                else {
+                    s = (uint32_t)(scales[j + 4] & 0x0fu) | ((uint32_t)(scales[j - 4] >> 6) << 4);
+                    m = ((uint32_t)(scales[j + 4] >> 4)) | ((uint32_t)(scales[j] >> 6) << 4);
+                }
+                sc[j] = d * (float)s;
+                mn[j] = dmin * (float)m;
+            }
+            const float* xb = x + (size_t)b * 256u;
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* q = qs + j * 32;
+                const float* xlo = xb + j * 64;
+                const float* xhi = xlo + 32;
+                float s_lo = 0.0f, s_hi = 0.0f, sx_lo = 0.0f, sx_hi = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    uint8_t qv = q[l];
+                    float a = xlo[l];
+                    float c = xhi[l];
+                    s_lo += (float)(qv & 0x0fu) * a;
+                    s_hi += (float)(qv >> 4) * c;
+                    sx_lo += a;
+                    sx_hi += c;
+                }
+                float s1 = sc[2 * j], s2 = sc[2 * j + 1];
+                float m1 = mn[2 * j], m2 = mn[2 * j + 1];
+                acc += s1 * s_lo - m1 * sx_lo + s2 * s_hi - m2 * sx_hi;
+            }
+        }
+        y[r] = acc;
+    }
+    return 1;
+}
 #pragma clang fp contract(on)
 #include "hexora_dense_batch.h"
 
@@ -515,8 +592,14 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, c
     (void)h;
     if (slot >= HEXORA_NDENSE_MAP || !g_dense_va[slot] || !x || !y) return AEE_EBADPARM;
     uint64_t required;
-    if (kind > 3 || xLen < 0 || yLen < 0 || (uint32_t)xLen < cols || (uint32_t)yLen < rows)
+    if (kind > 4 || xLen < 0 || yLen < 0 || (uint32_t)xLen < cols || (uint32_t)yLen < rows)
         return AEE_EBADPARM;
+    if (kind == 4) {
+        required = (uint64_t)rows * (uint64_t)(cols / 256u) * 144u;
+        if (required > g_dense_sz[slot]) return AEE_EBADPARM;
+        return dense_matvec_q4k_exact_f32(g_dense_va[slot], x, y, rows, cols)
+            ? AEE_SUCCESS : AEE_EFAILED;
+    }
     if (kind == 3) {
         required = (uint64_t)rows * (uint64_t)cols * 4u;
         if (required > g_dense_sz[slot]) return AEE_EBADPARM;
@@ -810,6 +893,43 @@ static void hex_queue_worker(void* arg) {
                                 status = 1u;
                             }
                         }
+                    }
+                } else if (op == 5u) { // multi-op batch (opbatch): descriptor table
+                    // header @0 nops; descriptors @32 each 64 bytes:
+                    // kind,a,b,c,d,xoff,yoff,aux0,aux1,pad[6]
+                    // kind 2: routed_group(a=count,b=embd,c=ff,aux0=slots,aux1=vers)
+                    // kind 3: dense_matvec(a=slot,b=cols,c=rows,d=kind)
+                    uint32_t nops = 0;
+                    __builtin_memcpy(&nops, bp + 0, 4);
+                    if (a >= 1u && a <= 6u && b == nops && buf.size >= 32u + (uint64_t)nops * 64u) {
+                        int allok = 1;
+                        for (uint32_t k = 0; k < nops && allok; ++k) {
+                            const uint8_t* d = bp + 32u + (size_t)k * 64u;
+                            uint32_t w[10];
+                            __builtin_memcpy(w, d, 40);
+                            uint32_t kind = w[0], wa = w[1], wb = w[2], wc = w[3], wd = w[4];
+                            uint32_t xoff = w[5], yoff = w[6], aux0 = w[7], aux1 = w[8];
+                            if (kind == 2u) {
+                                if (wa < 1u || wa > 8u || wb > 16384u || (wb & 31u) ||
+                                    (uint64_t)xoff + (uint64_t)wb * 4u > buf.size ||
+                                    (uint64_t)yoff + (uint64_t)wa * (uint64_t)wb * 4u > buf.size ||
+                                    (uint64_t)aux0 + (uint64_t)wa * 4u > buf.size ||
+                                    (uint64_t)aux1 + (uint64_t)wa * 8u > buf.size) { allok = 0; break; }
+                                AEEResult r = hexora_npu_routed_group(0, (const uint32*)(bp + aux0), (int)wa,
+                                    (const uint64*)(bp + aux1), (int)wa, (const float*)(bp + xoff),
+                                    (int)wb, (float*)(bp + yoff), (int)(wa * wb), wb, wc);
+                                if (r != AEE_SUCCESS) allok = 0;
+                            } else if (kind == 3u) {
+                                if (wa >= HEXORA_NDENSE_MAP || !g_dense_va[wa] || wb < 32u || wb > 16384u ||
+                                    (wb & 31u) || wc < 1u || wd > 4u ||
+                                    (uint64_t)xoff + (uint64_t)wb * 4u > buf.size ||
+                                    (uint64_t)yoff + (uint64_t)wc * 4u > buf.size) { allok = 0; break; }
+                                AEEResult r = hexora_npu_dense_matvec(0, wa, (const float*)(bp + xoff),
+                                    (int)wb, (float*)(bp + yoff), (int)wc, wc, wb, wd);
+                                if (r != AEE_SUCCESS) allok = 0;
+                            } else { allok = 0; }
+                        }
+                        status = allok ? 1u : 0u;
                     }
                 } else if (op == 9u) { // math probe: n floats -> 4 outputs each
                     const uint32_t xoff = 128u, yoff = 65664u;

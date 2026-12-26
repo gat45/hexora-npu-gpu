@@ -154,12 +154,21 @@ static int hx_map_entry(FEnt* e,int bytes) {
     return 1;
 }
 
-int hexora_client_group(const char* path,int layer,int layers,const uint32_t* ids,
-                        int count,int bytes,const float* x,int embd,int ff,float* y) {
+static int hx_group_call(const char* path,int layer,int layers,const uint32_t* ids,
+                        int count,int bytes,const float* x,int embd,int ff,float* y,
+                        int shared_handle,int shared_cols,int shared_rows,
+                        const float* sh_x,float* sh_y) {
     if (!g_h || !path || !ids || !x || !y || layer<0 || layer>=layers ||
         count<1 || count>HX_ROUTES || bytes<=0 || embd<32 || ff<32 ||
         embd>INT_MAX/count || (embd&31) || (ff&31) ||
         (uint64_t)(embd/32)*(ff/32)*1728u!=(uint64_t)bytes) return -1;
+    const DenseEnt* sde = NULL;
+    if (shared_handle >= 0) {
+        if (shared_handle >= HEX_DENSE_MAX || !sh_x || !sh_y || shared_cols < 32 ||
+            (shared_cols & 31) || shared_rows < 1) return -1;
+        sde = &g_dense[shared_handle];
+        if (sde->used != 1 || sde->cols != shared_cols || sde->rows != shared_rows) return -1;
+    }
     fexp_init();
     if (fexp_capacity || !hx_plan(bytes,count)) return -2;
     // With less than one group per layer, reserve a private prefix for
@@ -293,7 +302,7 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
         uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
         uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
         if (xneed > need) need = xneed;
-        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+        if (shared_handle < 0 && need <= HEX_DQ_BYTES && dq_init() == 0) {
             memcpy(g_dqbuf, slots, (size_t)count * sizeof(uint32_t));
             memcpy((uint8_t*)g_dqbuf + 64, versions, (size_t)count * sizeof(uint64_t));
             memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
@@ -302,10 +311,40 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
                 memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
                 rc = 0;
             }
+        } else if (shared_handle >= 0 && dq_init() == 0) {
+            // One opbatch (op 5) executes the routed experts and the shared
+            // expert down projection back to back in a single dspqueue roundtrip.
+            uint64_t slots_off = 256u, vers_off = 320u, xg_off = 512u;
+            uint64_t xs_off = (xg_off + (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+            uint64_t yg_off = (xs_off + (uint64_t)shared_cols * 4u + 63u) & ~(uint64_t)63u;
+            uint64_t ys_off = (yg_off + (uint64_t)count * (uint64_t)embd * 4u + 63u) & ~(uint64_t)63u;
+            uint64_t need2 = ys_off + (uint64_t)shared_rows * 4u;
+            if (need2 <= HEX_DQ_BYTES) {
+                uint8_t* buf = (uint8_t*)g_dqbuf;
+                memset(buf, 0, 512);
+                uint32_t nops = 2u;
+                uint32_t d0[10] = { 2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
+                    (uint32_t)xg_off, (uint32_t)yg_off, (uint32_t)slots_off, (uint32_t)vers_off, 0u };
+                uint32_t d1[10] = { 3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols, (uint32_t)shared_rows,
+                    (uint32_t)sde->kind, (uint32_t)xs_off, (uint32_t)ys_off, 0u, 0u, 0u };
+                memcpy(buf, &nops, 4);
+                memcpy(buf + 32u, d0, 40u);
+                memcpy(buf + 96u, d1, 40u);
+                memcpy(buf + slots_off, slots, (size_t)count * sizeof(uint32_t));
+                memcpy(buf + vers_off, versions, (size_t)count * sizeof(uint64_t));
+                memcpy(buf + xg_off, x, (size_t)embd * sizeof(float));
+                memcpy(buf + xs_off, sh_x, (size_t)shared_cols * sizeof(float));
+                uint8_t rsp[192];
+                if (dq_call(5u, 2u, 2u, 0u, 0u, (uint32_t)need2, rsp) == 0) {
+                    memcpy(y, buf + yg_off, (size_t)count * (size_t)embd * sizeof(float));
+                    memcpy(sh_y, buf + ys_off, (size_t)shared_rows * sizeof(float));
+                    rc = 0;
+                }
+            }
         }
     }
 #endif
-    if (rc != 0) rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
+    if (rc != 0 && shared_handle < 0) rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
     if (rc == 0) {
         ++hx_groups;
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
@@ -323,5 +362,18 @@ done:
     close(fd);
     if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;
     return rc;
+}
+
+int hexora_client_group(const char* path,int layer,int layers,const uint32_t* ids,
+                        int count,int bytes,const float* x,int embd,int ff,float* y) {
+    return hx_group_call(path,layer,layers,ids,count,bytes,x,embd,ff,y,-1,0,0,NULL,NULL);
+}
+
+int hexora_client_group_shared(const char* path,int layer,int layers,const uint32_t* ids,
+                               int count,int bytes,const float* x,int embd,int ff,
+                               int shared_handle,int shared_cols,int shared_rows,
+                               const float* sh_x,float* y,float* sh_y) {
+    return hx_group_call(path,layer,layers,ids,count,bytes,x,embd,ff,y,
+                         shared_handle,shared_cols,shared_rows,sh_x,sh_y);
 }
 

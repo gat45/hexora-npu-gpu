@@ -134,7 +134,8 @@ mod imp {
     type AdviseFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int)->c_int;
     type HcMixFn=unsafe extern "C" fn(c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
     type MathProbeFn=unsafe extern "C" fn(*const f32,c_int,*mut f32)->c_int;
-    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, math_probe: Option<MathProbeFn> }
+    type GroupSharedFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,c_int,c_int,c_int,*const f32,*mut f32,*mut f32)->c_int;
+    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, math_probe: Option<MathProbeFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -173,7 +174,7 @@ mod imp {
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
             OPENED.store(true, Ordering::Release);
-            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), math_probe:sym(h,b"hexora_client_math_probe\0") })
+            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), math_probe:sym(h,b"hexora_client_math_probe\0") })
         }).as_ref()
     }
 
@@ -216,6 +217,27 @@ mod imp {
         GROUPS.fetch_add(1,Ordering::Relaxed);
         CALLS.fetch_add(1,Ordering::Relaxed);
         Some(y)
+    }
+    pub fn group_shared(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize,
+                        shared_handle:i32, shared_cols:usize, shared_rows:usize, sh_x:&[f32])
+        -> Option<(Vec<f32>, Vec<f32>)> {
+        let f=ensure_open()?.group_shared?;
+        let path=CString::new(path).ok()?;
+        let len=ids.len().checked_mul(x.len())?;
+        if ids.is_empty() || ids.len()>8 || layer>=layers || x.is_empty() || sh_x.len()!=shared_cols ||
+            shared_rows==0 || [len, layers, stride, ff, shared_cols, shared_rows].iter().any(|&v| v>i32::MAX as usize) {
+            return None;
+        }
+        let mut y=vec![0.0f32;len];
+        let mut sy=vec![0.0f32;shared_rows];
+        let _guard=LOCK.lock().ok()?;
+        let rc=unsafe {f(path.as_ptr(),layer as c_int,layers as c_int,ids.as_ptr(),ids.len() as c_int,
+            stride as c_int,x.as_ptr(),x.len() as c_int,ff as c_int,shared_handle as c_int,
+            shared_cols as c_int,shared_rows as c_int,sh_x.as_ptr(),y.as_mut_ptr(),sy.as_mut_ptr())};
+        if rc!=0 || !y.iter().all(|v|v.is_finite()) || !sy.iter().all(|v|v.is_finite()) {return None;}
+        GROUPS.fetch_add(1,Ordering::Relaxed);
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        Some((y,sy))
     }
     pub fn advise(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize) -> bool {
         let c=match ensure_open() { Some(c)=>c, None=>return false };
@@ -372,6 +394,7 @@ mod imp {
     pub fn dense_release(_: i32) {}
     pub fn hc_mix(_:i32,_:i32,_:&[f32],_:usize,_:usize,_:&mut [f32])->bool { false }
     pub fn math_probe(_: &[f32]) -> Option<Vec<f32>> { None }
+    pub fn group_shared(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize,_:i32,_:usize,_:usize,_:&[f32]) -> Option<(Vec<f32>, Vec<f32>)> { None }
     pub fn dense_register(_ty: u32, _rows: usize, _cols: usize, _src: &[u8]) -> Result<i32, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -393,7 +416,15 @@ pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usi
     v
 }
 
-pub use imp::{advise, batch};
+pub use imp::{advise, batch, group_shared};
+
+pub fn routed_group_shared(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize,
+                           shared_handle:i32, shared_cols:usize, shared_rows:usize, sh_x:&[f32])
+    -> Option<(Vec<f32>, Vec<f32>)> {
+    let v=imp::group_shared(path,layer,layers,ids,stride,x,ff,shared_handle,shared_cols,shared_rows,sh_x);
+    if v.is_none() { GROUP_ERRORS.fetch_add(1,Ordering::Relaxed); }
+    v
+}
 
 
 
