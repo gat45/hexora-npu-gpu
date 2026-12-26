@@ -73,12 +73,13 @@ mod imp {
     type CloseFn = unsafe extern "C" fn();
     type FfnFn = unsafe extern "C" fn(*const c_void, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
     type DenseRegFn = unsafe extern "C" fn(c_int, c_int, c_int, *const c_void, c_int) -> c_int;
+    type DenseReleaseFn = unsafe extern "C" fn(c_int)->c_int;
     type DenseMvFn = unsafe extern "C" fn(c_int, *const f32, *mut f32) -> c_int;
     type ExpFileFn = unsafe extern "C" fn(*const c_char, i64, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
 
     type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
     type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
-    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
+    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_release: Option<DenseReleaseFn>, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -115,7 +116,7 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
+            Some(Client { dense_release:sym(h,b"hexora_client_dense_release\0"), batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
         }).as_ref()
     }
 
@@ -177,11 +178,22 @@ mod imp {
 
     #[allow(dead_code)]
     pub fn shutdown() {
-        if let Some(Some(c)) = CLIENT.get() { unsafe { (c.close)(); } }
+        if let Ok(_guard)=LOCK.lock() { if let Some(Some(c)) = CLIENT.get() { unsafe { (c.close)(); } } }
     }
 
     /// Tile a GGUF-quantized dense tensor into an rpcmem block and map it
     /// zero-copy into the DSP. Returns a client handle (>= 0).
+    pub fn dense_release(h:i32) {
+        if let Some(Some(c))=CLIENT.get() {
+            if let Some(f)=c.dense_release {
+                if let Ok(_guard)=LOCK.lock() {
+                    let rc=unsafe{f(h)};
+                    if rc!=0 {eprintln!("HEXORA_DENSE: release handle={h} rc={rc}");}
+                }
+            }
+        }
+    }
+
     pub fn dense_register(ty: u32, rows: usize, cols: usize, src: &[u8]) -> Result<i32, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.dense_reg { Some(f) => f, None => return Err("client sans dense_register".into()) };
@@ -245,6 +257,7 @@ mod imp {
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
         Err("NPU backend uniquement sur Android".into())
     }
+    pub fn dense_release(_:i32) {}
     pub fn dense_register(_ty: u32, _rows: usize, _cols: usize, _src: &[u8]) -> Result<i32, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -258,7 +271,7 @@ mod imp {
     pub fn shutdown() {}
 }
 
-pub use imp::{available, shutdown, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
+pub use imp::{available, shutdown, dense_release, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
 
 pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
     let v=imp::group(path,layer,layers,ids,stride,x,ff);

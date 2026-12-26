@@ -144,17 +144,12 @@ impl WeightStore {
             && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0)
             && rows >= 32 && cols >= 32 && rows.saturating_mul(cols) >= 65_536
         {
-            let cached = self.npu_handles.lock().ok().and_then(|m| m.get(name).copied());
-            let handle = match cached {
-                Some(h) => h,
-                None => {
-                    let h = match crate::npu::dense_register(ty, rows, cols, data) {
-                        Ok(h) => h,
-                        Err(e) => { eprintln!("HEXORA_NPU dense register {name}: {e}"); -1 }
-                    };
-                    if let Ok(mut m) = self.npu_handles.lock() { m.insert(name.to_string(), h); }
-                    h
-                }
+            let handle = {
+                let mut cache=self.npu_handles.lock().map_err(|_|"dense handle lock poisoned")?;
+                *cache.entry(name.to_string()).or_insert_with(|| match crate::npu::dense_register(ty,rows,cols,data) {
+                    Ok(h)=>h,
+                    Err(e)=>{eprintln!("HEXORA_NPU dense register {name}: {e}");-1}
+                })
             };
             if handle >= 0 {
                 match crate::npu::dense_matvec(handle, x, rows, cols) {
@@ -310,5 +305,14 @@ mod sensitive_tests {
         }
         assert!(WeightStore::protected("blk.7.attn_output.weight",2048));
         assert!(!WeightStore::protected("blk.1.ffn_up_shexp.weight",256));
+    }
+}
+
+impl Drop for WeightStore {
+    fn drop(&mut self) {
+        let cache=self.npu_handles.get_mut().unwrap_or_else(|e|e.into_inner());
+        for (_,handle) in cache.drain() {
+            if handle>=0 { crate::npu::dense_release(handle); }
+        }
     }
 }

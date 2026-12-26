@@ -34,3 +34,4 @@ jobs:
           /tmp/iso
       - run: cc -O3 -Wall -Wextra -Werror tests/compact_copy.c -o /tmp/hx-copy && /tmp/hx-copy
       - run: python3 tests/reverse_mcp_test.py
+      - run: python3 tests/dense_lifetime.py

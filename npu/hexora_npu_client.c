@@ -54,8 +54,10 @@ int hexora_client_open(void) {
 }
 
 static void fexp_release_all(void);
+static int dense_release_all(void);
 void hexora_client_close(void) {
     if (g_h != 0) {
+        if (!dense_release_all()) { fprintf(stderr,"HEXORA_DENSE: close postponed; live mapping\n"); return; }
         fexp_release_all();
         hexora_npu_close(g_h);
         g_h = 0;
@@ -230,7 +232,7 @@ static int dense_tile_tensor(uint8_t* dst, int kind, int rows, int cols, const u
 
 int hexora_client_dense_register(int ty, int rows, int cols, const void* src, int len) {
     if (g_h == 0 && hexora_client_open() != 0) return -100;
-    if (!src || rows <= 0 || cols <= 0 || (cols & 31)) return -101;
+    if (!src || len<=0 || rows <= 0 || cols <= 0 || (cols & 31)) return -101;
     int kind = -1;
     int tile_bytes = 0;
     if (ty == 12) { kind = 0; tile_bytes = 640; }
@@ -238,14 +240,18 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     else if (ty == 14) { kind = 2; tile_bytes = 1152; }
     else return -102;
     if ((kind == 0 || kind == 2) && (cols % 256)) return -103;
+    unsigned block=kind==1?32u:256u;
+    unsigned encoded=kind==1?18u:kind==0?144u:210u;
+    uint64_t expected=(uint64_t)(unsigned)rows*(unsigned)(cols/block)*encoded;
+    if (expected!=(uint64_t)len) return -110;
     int free_idx = -1;
     for (int i = 0; i < HEX_DENSE_MAX; ++i) { if (!g_dense[i].used) { free_idx = i; break; } }
     if (free_idx < 0) return -104;
     uint32_t nk = (uint32_t)(cols / 32);
-    uint32_t nct = (uint32_t)((rows + 31) / 32);
+    uint32_t nct = ((uint32_t)rows + 31u) / 32u;
     uint64_t bytes = (uint64_t)nct * nk * (uint64_t)tile_bytes;
     uint64_t alloc = (bytes + 128u + 4095u) & ~(uint64_t)4095u;
-    (void)len;
+    if (alloc>SIZE_MAX) return -110;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
     if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed\n", (unsigned long long)alloc); return -105; }
     memset(base, 0, (size_t)alloc);
@@ -259,7 +265,14 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     dense_flush_range(base, (size_t)alloc);
     uint32_t slot = 0;
     int rc = (int)hexora_npu_dense_map(g_h, fd, alloc, &slot);
-    if (rc != 0) { fprintf(stderr, "HEXORA_DENSE: dense_map rc=%d size=%llu\n", rc, (unsigned long long)alloc); fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -108; }
+    if (rc != 0) {
+        fprintf(stderr,"HEXORA_DENSE: dense_map rc=%d size=%llu\n",rc,(unsigned long long)alloc);
+        if (!fastrpc_munmap(g_domain,fd,base,(size_t)alloc)) rpcmem_free(base);
+        else {
+            DenseEnt* e=&g_dense[free_idx]; e->base=base; e->fd=fd; e->size=alloc; e->used=2;
+        }
+        return -108;
+    }
     DenseEnt* e = &g_dense[free_idx];
     e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot;
     e->rows = rows; e->cols = cols; e->kind = kind; e->used = 1;
@@ -267,7 +280,7 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
 }
 
 int hexora_client_dense_matvec(int handle, const float* x, float* y) {
-    if (handle < 0 || handle >= HEX_DENSE_MAX || !g_dense[handle].used) return -1;
+    if (handle < 0 || handle >= HEX_DENSE_MAX || g_dense[handle].used!=1) return -1;
     DenseEnt* e = &g_dense[handle];
     if (g_h == 0 && hexora_client_open() != 0) return -2;
     return (int)hexora_npu_dense_matvec(g_h, e->dsp_slot, x, e->cols, y, e->rows,
@@ -277,13 +290,22 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
 int hexora_client_dense_release(int handle) {
     if (handle < 0 || handle >= HEX_DENSE_MAX || !g_dense[handle].used) return -1;
     DenseEnt* e = &g_dense[handle];
-    (void)hexora_npu_dense_unmap(g_h, e->dsp_slot, e->size);
-    (void)fastrpc_munmap(g_domain, e->fd, e->base, (size_t)e->size);
+    if (e->used==1) {
+        if (hexora_npu_dense_unmap(g_h,e->dsp_slot,e->size)!=0) return -2;
+        e->used=2;
+    }
+    if (fastrpc_munmap(g_domain,e->fd,e->base,(size_t)e->size)!=0) return -3;
     rpcmem_free(e->base);
     memset(e, 0, sizeof(*e));
     return 0;
 }
 
+static int dense_release_all(void) {
+    int ok=1;
+    for (int i=0;i<HEX_DENSE_MAX;i++)
+        if (g_dense[i].used && hexora_client_dense_release(i)) ok=0;
+    return ok;
+}
 int hexora_client_dense_count(void) {
     int n = 0;
     for (int i = 0; i < HEX_DENSE_MAX; ++i) if (g_dense[i].used) n++;
@@ -494,7 +516,7 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
         int h=handles[i];
         if (h<0 || h>=HEX_DENSE_MAX) return -2;
         const DenseEnt* e=&g_dense[h];
-        if (!e->used || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
+        if (e->used!=1 || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
         plan[3*i]=e->dsp_slot;
         plan[3*i+1]=e->rows;
         plan[3*i+2]=e->kind;
