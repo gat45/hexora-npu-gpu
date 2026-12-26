@@ -145,7 +145,7 @@ mod imp {
     type AttnInitFn=unsafe extern "C" fn(c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32)->c_int;
     type AttnStepFn=unsafe extern "C" fn(c_int,*const f32,c_int,c_int,c_int,c_int,c_int,c_int,*const f32,*const f32,c_int,f32,c_int,c_int,c_int,c_int,*mut f32)->c_int;
     type AttnResetFn=unsafe extern "C" fn()->c_int;
-    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, gdn_init: Option<GdnInitFn>, gdn_step: Option<GdnStepFn>, gdn_step_fused: Option<GdnStepFusedFn>, gdn_reset: Option<GdnResetFn>, attn_init: Option<AttnInitFn>, attn_step_fused: Option<AttnStepFn>, attn_reset: Option<AttnResetFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, hc_mix_inj: Option<HcMixInjFn>, hc_mix_g: Option<HcMixFn>, hc_mix_inj_g: Option<HcMixInjFn>, math_probe: Option<MathProbeFn>, hmx_probe: Option<HmxProbeFn>, hvx_probe: Option<HvxProbeFn> }
+    struct Client { open: OpenFn, prefill: Option<BatchFn>, batch: Option<BatchFn>, group: Option<GroupFn>, group_shared: Option<GroupSharedFn>, gdn_init: Option<GdnInitFn>, gdn_step: Option<GdnStepFn>, gdn_step_fused: Option<GdnStepFusedFn>, gdn_reset: Option<GdnResetFn>, attn_init: Option<AttnInitFn>, attn_step_fused: Option<AttnStepFn>, attn_reset: Option<AttnResetFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, hc_mix_inj: Option<HcMixInjFn>, hc_mix_g: Option<HcMixFn>, hc_mix_inj_g: Option<HcMixInjFn>, math_probe: Option<MathProbeFn>, hmx_probe: Option<HmxProbeFn>, hvx_probe: Option<HvxProbeFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -184,7 +184,7 @@ mod imp {
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
             OPENED.store(true, Ordering::Release);
-            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), gdn_init: sym(h,b"hexora_client_gdn_init\0"), gdn_step: sym(h,b"hexora_client_gdn_step\0"), gdn_step_fused: sym(h,b"hexora_client_gdn_step_fused\0"), gdn_reset: sym(h,b"hexora_client_gdn_reset\0"), attn_init: sym(h,b"hexora_client_attn_init\0"), attn_step_fused: sym(h,b"hexora_client_attn_step_fused\0"), attn_reset: sym(h,b"hexora_client_attn_reset\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), hc_mix_inj:sym(h,b"hexora_client_hc_mix_inj\0"), hc_mix_g:sym(h,b"hexora_client_hc_mix_g\0"), hc_mix_inj_g:sym(h,b"hexora_client_hc_mix_inj_g\0"), math_probe:sym(h,b"hexora_client_math_probe\0"), hmx_probe:sym(h,b"hexora_client_hmx_probe\0"), hvx_probe:sym(h,b"hexora_client_hvx_probe\0") })
+            Some(Client { open, prefill:sym(h,b"hexora_client_prefill\0"), batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), group_shared: sym(h,b"hexora_client_group_shared\0"), gdn_init: sym(h,b"hexora_client_gdn_init\0"), gdn_step: sym(h,b"hexora_client_gdn_step\0"), gdn_step_fused: sym(h,b"hexora_client_gdn_step_fused\0"), gdn_reset: sym(h,b"hexora_client_gdn_reset\0"), attn_init: sym(h,b"hexora_client_attn_init\0"), attn_step_fused: sym(h,b"hexora_client_attn_step_fused\0"), attn_reset: sym(h,b"hexora_client_attn_reset\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), hc_mix_inj:sym(h,b"hexora_client_hc_mix_inj\0"), hc_mix_g:sym(h,b"hexora_client_hc_mix_g\0"), hc_mix_inj_g:sym(h,b"hexora_client_hc_mix_inj_g\0"), math_probe:sym(h,b"hexora_client_math_probe\0"), hmx_probe:sym(h,b"hexora_client_hmx_probe\0"), hvx_probe:sym(h,b"hexora_client_hvx_probe\0") })
         }).as_ref()
     }
 
@@ -201,6 +201,22 @@ mod imp {
         Some(c)
     }
 
+    pub fn prefill(handles:&[i32;3], xs:&[Vec<f32>], rows:usize, dma:bool)->Option<Vec<f32>> {
+        let f=ensure_open()?.prefill?;
+        let cols=xs.first()?.len();
+        if !(2..=32).contains(&xs.len()) || !(1..=16384).contains(&cols) ||
+            !(1..=131072).contains(&rows) || xs.iter().any(|x|x.len()!=cols) { return None; }
+        let x:Vec<f32>=xs.iter().flatten().copied().collect();
+        let mut y=vec![0.0;xs.len()*rows];
+        let _lock=LOCK.lock().ok()?;
+        let rc=unsafe {f(handles.as_ptr(),xs.len() as i32,x.as_ptr(),cols as i32,
+                         y.as_mut_ptr(),rows as i32,dma as i32)};
+        if rc!=0 || !y.iter().all(|v|v.is_finite()) { return None; }
+        DENSE_CALLS.fetch_add(1,Ordering::Relaxed);
+        BATCHES.fetch_add(1,Ordering::Relaxed);
+        if dma {DMA_BATCHES.fetch_add(1,Ordering::Relaxed);}
+        Some(y)
+    }
     pub fn batch(handles:&[i32], x:&[f32], total:usize, dma:bool)->Option<Vec<f32>> {
         let f=ensure_open()?.batch?;
         if !(2..=8).contains(&handles.len()) || total>i32::MAX as usize || x.len()>i32::MAX as usize {return None;}
@@ -500,6 +516,7 @@ mod imp {
 #[cfg(not(target_os = "android"))]
 mod imp {
     pub fn available() -> bool { false }
+    pub fn prefill(_: &[i32;3],_: &[Vec<f32>],_: usize,_:bool)->Option<Vec<f32>>{None}
     pub fn batch(_: &[i32],_: &[f32],_: usize,_: bool)->Option<Vec<f32>>{None}
     pub fn group(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize)->Option<Vec<f32>> {None}
     pub fn advise(_: &str,_:usize,_:usize,_:&[u32],_:usize)->bool {false}
@@ -545,7 +562,7 @@ pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usi
     v
 }
 
-pub use imp::{advise, batch, group_shared};
+pub use imp::{advise, prefill, batch, group_shared};
 
 pub fn routed_group_shared(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize,
                            shared_handle:i32, shared_cols:usize, shared_rows:usize, sh_x:&[f32])
