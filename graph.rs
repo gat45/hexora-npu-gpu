@@ -65,7 +65,9 @@ pub fn schedule(ops: &[OpDesc]) -> Vec<Vec<u32>> {
 }
 
 /// Groups same-level ops into batches bounded by bytes and op count, preserving order.
+/// Refuses impossible limits (zero) and ops individually larger than `max_bytes`.
 pub fn group_batches(ops: &[OpDesc], max_bytes: u64, max_ops: usize) -> Vec<GraphBatch> {
+    if max_bytes == 0 || max_ops == 0 { return Vec::new(); }
     let levels = schedule(ops);
     let by_id: HashMap<u32, &OpDesc> = ops.iter().map(|o| (o.id, o)).collect();
     let mut batches = Vec::new();
@@ -74,6 +76,7 @@ pub fn group_batches(ops: &[OpDesc], max_bytes: u64, max_ops: usize) -> Vec<Grap
         for id in level {
             let Some(op) = by_id.get(&id) else { continue };
             let bytes = op.output_bytes;
+            if bytes > max_bytes { continue; }
             if !cur.ops.is_empty() && (cur.input_bytes + bytes > max_bytes || cur.ops.len() >= max_ops) {
                 batches.push(std::mem::replace(&mut cur, GraphBatch { ops: Vec::new(), input_bytes: 0, estimated_us: 0 }));
             }
@@ -109,7 +112,12 @@ impl GraphCache {
     }
 
     pub fn get_or_compile(&mut self, ops: &[OpDesc], max_bytes: u64, max_ops: usize) -> &[GraphBatch] {
-        let sig = Self::signature(ops);
+        // The compiled plan depends on the budgets, not only on the op shapes.
+        let mut sig = Self::signature(ops);
+        for b in [max_bytes, max_ops as u64] {
+            sig ^= b;
+            sig = sig.wrapping_mul(0x100000001b3);
+        }
         self.entries.entry(sig).or_insert_with(|| group_batches(ops, max_bytes, max_ops))
     }
 }
@@ -131,14 +139,24 @@ mod tests {
         let levels = schedule(&ops);
         assert_eq!(levels, vec![vec![1, 2], vec![3], vec![4]]);
         let batches = group_batches(&ops, 150, 8);
+        // op 3 (200 bytes) exceeds the 150-byte budget: refused, never batched alone
+        assert_eq!(batches.len(), 3);
         assert_eq!(batches[0].ops, vec![1]);
         assert_eq!(batches[1].ops, vec![2]);
-        assert_eq!(batches[2].ops, vec![3]);
-        assert_eq!(batches[3].ops, vec![4]);
+        assert_eq!(batches[2].ops, vec![4]);
+        assert!(batches.iter().all(|b| !b.ops.contains(&3)));
+        // zero limits refuse all work
+        assert!(group_batches(&ops, 150, 0).is_empty());
+        assert!(group_batches(&ops, 0, 8).is_empty());
         let mut gc = GraphCache::default();
         let n1 = gc.get_or_compile(&ops, 150, 8).len();
         let n2 = gc.get_or_compile(&ops, 150, 8).len();
-        assert_eq!(n1, 4);
-        assert_eq!(n2, 4);
+        assert_eq!(n1, 3);
+        assert_eq!(n2, 3);
+        // same graph with a larger budget must give a distinct plan, not reuse the cached one
+        let n3 = gc.get_or_compile(&ops, 1000, 8).len();
+        assert_eq!(n3, 3);
+        assert_eq!(gc.get_or_compile(&ops, 1000, 8)[0].ops, vec![1, 2]);
+        assert_eq!(gc.get_or_compile(&ops, 150, 8)[0].ops, vec![1]);
     }
 }
