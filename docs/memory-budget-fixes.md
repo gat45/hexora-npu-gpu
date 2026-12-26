@@ -51,7 +51,28 @@ dspqueue. Hexora still uses a static 1 024-slot table and one FastRPC call per
 layer; the union budget removes the host/DSP mismatch but does not implement
 chunk paging or opbatch.
 
+## CPH2747 500-token prompt benchmark
+Config: `HEXORA_NPU=1 HEXORA_NPU_DENSE=1 HEXORA_FEXP_SLOTS=0
+HEXORA_BANK_MIB=866 HEXORA_BANK_PREFETCH=1 HEXORA_DENSE_BATCH=1
+HEXORA_DMA=1 HEXORA_SENSITIVE_CPU=0`, prompt = 50x "The quick brown fox
+jumps over the lazy dog" (500 tokens exact, trailing '.' removed), ctx 1024,
+greedy, max 8 tokens.
+
+- Prefill: 500 tokens in 950 167 ms = **0.526 tok/s** (1.900 s/prompt token).
+- Decode: 7 steps after prefill: 1918.8 / 1971.9 / 1755.5 / 1808.8 / 1788.8 /
+  1694.0 / 2030.1 ms, average **1852.6 ms = 0.540 tok/s**.
+- Output: `" The quick brown fox jumps over the lazy"` (8 tokens), stop-style
+  coherent continuation.
+- Stats: `QWEN4_NPU calls=20280 fails=0 fallbacks=0 dense_regs=485
+  dense_fails=0`; `QWEN4_DENSE batches=40560 dma=40560 errors=0
+  sensitive_cpu=0`; `QWEN4_BANK groups=20280 errors=0`.
+- Reverse comparison: MobiInfer target observed ~15 tok/s decode (~66 ms), so
+  Hexora is ~28x slower on decode and prefill is limited by running the full
+  CPU+NPU forward per prompt token (no batched prefill / opbatch yet). The
+  reverse `htp_opbatch`, dspqueue and HMX/prefill banks are still missing.
+
 ## Tests
-`cargo test --offline` 39/39, `tests/dense_lifetime.py`,
-`tests/reverse_mcp_test.py`, `tests/predict_advice_test.py`,
-`tests/bank_test.py`, `tests/fexp_host_mock.py`, `tests/dense_pipeline.c` PASS.
+`cargo test --offline` 40/40, `selftest` `MOTEUR_SELFTEST_OK checks=7`,
+`tests/dense_lifetime.py`, `tests/reverse_mcp_test.py`,
+`tests/predict_advice_test.py`, `tests/bank_test.py`,
+`tests/fexp_host_mock.py`, `tests/dense_pipeline.c` PASS.
