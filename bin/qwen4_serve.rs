@@ -193,7 +193,8 @@ fn main() {
     let model_path = Path::new(&args[1]);
     let experts_dir = Path::new(&args[2]);
     let port: u16 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8080);
-    let mut model = match Qwen4Model::new(model_path, experts_dir, 1024) {
+    let ctx=std::env::var("HEXORA_CTX").ok().and_then(|s|s.parse::<usize>().ok()).filter(|&n|n>0).unwrap_or(1024);
+    let mut model = match Qwen4Model::new(model_path, experts_dir, ctx) {
         Ok(m) => m,
         Err(e) => { eprintln!("SERVE_OPEN_FAIL {e}"); std::process::exit(1); }
     };
@@ -286,6 +287,13 @@ fn main() {
                 send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}");
                 continue;
             }
+            if ids.len()>=ctx {
+                send(&mut stream,"400 Bad Request",r#"{"error":{"message":"prompt exceeds Hexora context"}}"#);
+                continue;
+            }
+            let max_tokens=max_tokens.min(ctx-ids.len());
+            let prior=moteur::npu::group_stats();
+            let prior_fallbacks=moteur::npu::stats().2;
             model.reset();
             let t0 = Instant::now();
             let mut logits = Vec::new();
@@ -362,8 +370,12 @@ fn main() {
             let text = model.tokenizer.decode(&out_ids);
             let ms = t0.elapsed().as_millis();
             println!("CHAT_OK prompt_tokens={} out_tokens={} ms={ms}", ids.len(), out_ids.len());
+            let now=moteur::npu::group_stats();
+            let groups=now.0-prior.0;
+            let errors=now.1-prior.1;
+            let fallbacks=moteur::npu::stats().2-prior_fallbacks;
             let resp = format!(
-                "{{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                "{{\"hexora\":{{\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 json_escape(&model_id), json_escape(&text), ids.len(), out_ids.len(), ids.len() + out_ids.len()
             );
             send(&mut stream, "200 OK", &resp);

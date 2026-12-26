@@ -433,7 +433,13 @@ static void fexp_report(void) {
             (unsigned long long)fexp_hits,(unsigned long long)fexp_misses,
             (unsigned long long)fexp_bytes,fexp_capacity);
 }
+#ifdef HX_GROUP_RPC
+static void hx_reset_plan(void);
+#endif
 static void fexp_release_all(void) {
+#ifdef HX_GROUP_RPC
+    hx_reset_plan();
+#endif
     for (int i=0;i<HEX_FEXP_POOL;++i) {
         FEnt* e=&g_fexp[i];
         if (!e->used) continue;
@@ -524,3 +530,7 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     if (!rc && cacheable) { e->identity=before; e->valid=1; }
     return rc == 0 ? 0 : rc;
 }
+
+#ifdef HX_GROUP_RPC
+#include "hexora_banks.h"
+#endif
