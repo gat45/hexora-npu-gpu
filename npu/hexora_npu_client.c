@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <pthread.h>
 #include <hexora_npu.h>
 #include <remote.h>
 #include <rpcmem.h>
@@ -800,6 +801,7 @@ typedef struct {
     uint32_t dsp_slot;   // dense-map slot (direct entry or slab)
     uint32_t dsp_handle; // value passed to DSP (slab tag + sub + slab slot)
     int slab;            // 0 = direct mapping, else slab index + 1
+    unsigned char busy, prefetched;
     struct stat identity;
     int valid;
     long long off;
@@ -838,6 +840,7 @@ static void fexp_report(void) {
 #ifdef HX_GROUP_RPC
 static void hx_reset_plan(void);
 static void hx_release_slabs(void);
+static void hx_pf_shutdown(void);
 #endif
 // A live DSP mapping has one payload for its entire lifetime.
 // On failure quarantine the entry. Never free memory still visible to DSP.
@@ -866,6 +869,7 @@ static int fexp_release_all(void) {
     g_direct_state=0;
     if (!fexp_retire(&compact_staging)) { fprintf(stderr,"HEXORA: staging unmap failed\n"); ok=0; }
 #ifdef HX_GROUP_RPC
+    hx_pf_shutdown();
     hx_reset_plan();
 #endif
     for (int i=0;i<HEX_FEXP_POOL;++i) {
