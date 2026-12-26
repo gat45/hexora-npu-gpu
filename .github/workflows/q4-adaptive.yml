@@ -1,0 +1,15 @@
+name: q4-adaptive
+on:
+  pull_request:
+  push:
+    branches: ['feat/adaptive-q4-inkling']
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --offline --all-targets
+      - run: cargo test --offline --no-default-features --lib
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off npu/q4_adaptive.c tests/q4_adaptive_bench.c -o /tmp/q4
+          /tmp/q4

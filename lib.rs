@@ -1,6 +1,8 @@
 //! Clean-room inference-engine core for ToRc/Hexora. Implemented in Rust from
 //! observed interfaces and behavior; no code copied from the MobiInfer binaries.
 
+mod adaptive_q4;
+mod expert_trace;
 pub mod attention;
 pub mod cache;
 pub mod descriptor;

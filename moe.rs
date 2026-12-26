@@ -34,6 +34,7 @@ pub fn moe_block(
     let logits = ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?;
     if logits.len() != n_expert { return Err(format!("router produced {} logits, expected {n_expert}", logits.len())); }
     let routes = moe_top_k(&logits, n_used);
+    crate::expert_trace::record(layer, &routes);
 
     // 2. routed experts (weighted sum)
     let mut out = vec![0.0f32; e];

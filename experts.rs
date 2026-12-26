@@ -66,6 +66,17 @@ impl ExpertLayer {
 
     fn matvec_tiled(&self, mat_base: usize, ne0: usize, ne1: usize, x: &[f32]) -> Result<Vec<f32>, String> {
         if x.len() != ne0 { return Err(format!("cols {ne0} != input {}", x.len())); }
+        if ne0 == 0 || ne1 == 0 || ne0 % 32 != 0 || ne1 % 32 != 0 {
+            return self.matvec_tiled_reference(mat_base, ne0, ne1, x);
+        }
+        let bytes = (ne0 / 32).checked_mul(ne1 / 32)
+            .and_then(|n| n.checked_mul(HTP_TILE_BYTES)).ok_or("matrix size overflow")?;
+        let w = self.map.slice(mat_base as u64, bytes).ok_or("matrix outside expert file")?;
+        crate::adaptive_q4::run(w, ne0, ne1, x, || self.matvec_tiled_reference(mat_base, ne0, ne1, x))
+    }
+
+    fn matvec_tiled_reference(&self, mat_base: usize, ne0: usize, ne1: usize, x: &[f32]) -> Result<Vec<f32>, String> {
+        if x.len() != ne0 { return Err(format!("cols {ne0} != input {}", x.len())); }
         let n_k_tiles = ne0 / 32;
         let mut y = vec![0.0f32; ne1];
         for row in 0..ne1 {
