@@ -3,6 +3,8 @@
 #include <hvx_hexagon_protos.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include "hexora_layout.h"
 
 #define HVX_VMEMU(A) (*((const HVX_UVector *)(A)))
 
@@ -35,6 +37,13 @@ static float f16_to_f32(uint16_t h) {
     float f;
     __builtin_memcpy(&f, &o, 4);
     return f;
+}
+
+/* A raw 576-byte tile ends after exactly 64 scale bytes. */
+static inline HVX_Vector hx_load_scale64(const uint8_t *p) {
+    HVX_Vector v = Q6_V_vzero();
+    memcpy(&v, p, 64);
+    return v;
 }
 
 static void matmul_scalar(const float* __restrict a, const float* __restrict b,
@@ -78,10 +87,10 @@ static void tiled_matvec_scalar(const uint8_t* __restrict W, const float* __rest
             float d = f16_to_f32(hb);
             const float* xb = x + (size_t)kt * 32u;
             float s = 0.0f;
-            for (uint32 p = 0; p < 16; ++p) {
-                uint8_t b = tile[(size_t)p * 32u + r];
-                s += (float)((int)(b & 15) - 8) * xb[2 * p];
-                s += (float)((int)(b >> 4) - 8) * xb[2 * p + 1];
+            for (uint32 j = 0; j < 16; ++j) {
+                unsigned shift = 4u * (j & 1u);
+                s += (float)((int)((tile[(j/2)*32u+r] >> shift) & 15u)-8) * xb[j];
+                s += (float)((int)((tile[(8u+j/2)*32u+r] >> shift) & 15u)-8) * xb[j+16];
             }
             acc += d * s;
         }
@@ -156,7 +165,7 @@ static int tiled_matvec_hvx_f32(const uint8_t* __restrict W, const float* __rest
             float __attribute__((aligned(128))) araw[32], braw[32], d[32];
             *(HVX_Vector *)araw = accA;
             *(HVX_Vector *)braw = accB;
-            HVX_Vector hs = HVX_VMEMU(tile + 512u);
+            HVX_Vector hs = hx_load_scale64(tile + 512u);
             HVX_VectorPair ds = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(hs));
             *(HVX_Vector *)d = Q6_V_lo_W(ds);
             for (uint32 a = 0; a < 16; ++a) {
@@ -173,7 +182,7 @@ static int tiled_matvec_hvx_f32(const uint8_t* __restrict W, const float* __rest
     return 1;
 }
 /* Fast Q4_0 tiled matvec (int8 compact activations + vrmpy), inspired by the
-   public MobiInfer kernel design (no code copied):
+   public MobiInfer kernel design (historical helper adaptation documented):
    - activation row quantized per 32-block to int8 q[j] with f32 scale d
      (stored as f16) and sum_q;
    - each 128-byte tile chunk holds 4 planes = 8 weights/row; unpack to bytes
@@ -189,13 +198,12 @@ typedef struct {
     uint16_t d_f16;
 } Q8Block;
 
-static inline HVX_VectorPair unpack_4bit_x2(HVX_Vector v_src, HVX_Vector mask_h4) {
-    HVX_Vector v_lo = Q6_V_vand_VV(v_src, mask_h4);
-    HVX_Vector v_hi = Q6_Vub_vlsr_VubR(v_src, 4);
-    HVX_VectorPair v01 = Q6_W_vshuff_VVR(v_hi, v_lo, -1);
-    HVX_Vector w0 = Q6_Vh_vshuff_Vh(Q6_V_lo_W(v01));
-    HVX_Vector w1 = Q6_Vh_vshuff_Vh(Q6_V_hi_W(v01));
-    return Q6_W_vcombine_VV(w1, w0);
+/* Byte-lane contract: use a compiler shuffle of four planes rather than
+ * the previously adapted sequence of HVX unpack/interleave intrinsics. */
+static inline HVX_VectorPair hx_unpack_row_words(HVX_Vector source) {
+    HVX_Vector first, second;
+    hx_unpack_four_planes(&source, &first, &second);
+    return Q6_W_vcombine_VV(second, first);
 }
 
 __attribute__((noinline))
@@ -235,7 +243,6 @@ static int tiled_matvec_hvx_q8(const uint8_t* __restrict W, const float* __restr
         __fp16 h = (__fp16)d;
         __builtin_memcpy(&b->d_f16, &h, 2);
     }
-    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     for (uint32 ct = 0; ct < nct; ++ct) {
         HVX_Vector acc = Q6_V_vzero();
         for (uint32 kt = 0; kt < nk; ++kt) {
@@ -244,10 +251,10 @@ static int tiled_matvec_hvx_q8(const uint8_t* __restrict W, const float* __restr
             HVX_Vector v1 = HVX_VMEMU(tile + 128u);
             HVX_Vector v2 = HVX_VMEMU(tile + 256u);
             HVX_Vector v3 = HVX_VMEMU(tile + 384u);
-            HVX_VectorPair w0 = unpack_4bit_x2(v0, mask_h4);
-            HVX_VectorPair w1 = unpack_4bit_x2(v1, mask_h4);
-            HVX_VectorPair w2 = unpack_4bit_x2(v2, mask_h4);
-            HVX_VectorPair w3 = unpack_4bit_x2(v3, mask_h4);
+            HVX_VectorPair w0 = hx_unpack_row_words(v0);
+            HVX_VectorPair w1 = hx_unpack_row_words(v1);
+            HVX_VectorPair w2 = hx_unpack_row_words(v2);
+            HVX_VectorPair w3 = hx_unpack_row_words(v3);
             int32_t a0, b0, a1, b1, a2, b2, a3, b3;
             const int8_t* q = qb[kt].q;
             __builtin_memcpy(&a0, q + 0, 4);  __builtin_memcpy(&b0, q + 4, 4);
@@ -264,7 +271,7 @@ static int tiled_matvec_hvx_q8(const uint8_t* __restrict W, const float* __restr
             vs = Q6_Vw_vrmpyacc_VwVubRb(vs, Q6_V_hi_W(w3), b3);
             vs = Q6_Vw_vsub_VwVw(vs, Q6_V_vsplat_R(qb[kt].sum_q * 8));
             HVX_Vector vf = Q6_Vsf_equals_Vw(vs);
-            HVX_Vector sc = HVX_VMEMU(tile + 512u);
+            HVX_Vector sc = hx_load_scale64(tile + 512u);
             HVX_Vector sc_even = Q6_Vh_vshuff_Vh(sc);
             HVX_Vector dsc = Q6_Vh_vsplat_R((int32_t)qb[kt].d_f16);
             HVX_Vector scale = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(sc_even, dsc));
@@ -288,9 +295,9 @@ AEEResult __QAIC_IMPL(hexora_npu_tiled_matvec)(remote_handle64 h, const uint8* w
                                                const float* x, int xLen, float* y, int yLen,
                                                uint32 ne0, uint32 ne1) {
     (void)h;
-    uint64_t bpt = (uint64_t)ne0 * ne1 / 32u * 18u;
-    if (!w || !x || !y) return AEE_EBADPARM;
-    if (wLen < (int)bpt || xLen < (int)ne0 || yLen < (int)ne1) return AEE_EBADPARM;
+    uint64_t bpt;
+    if (!w || !x || !y || ne1 % 32 || !hx_tile_bytes(ne1, ne0, 576, 1, &bpt)) return AEE_EBADPARM;
+    if (wLen < 0 || xLen < 0 || yLen < 0 || (uint64_t)wLen < bpt || (uint32_t)xLen < ne0 || (uint32_t)yLen < ne1) return AEE_EBADPARM;
     tiled_matvec(w, x, y, ne0, ne1);
     return AEE_SUCCESS;
 }
@@ -301,9 +308,10 @@ AEEResult __QAIC_IMPL(hexora_npu_tiled_ffn)(remote_handle64 h, const uint8* w, i
                                             const float* x, int xLen, float* y, int yLen,
                                             uint32 embd, uint32 ff) {
     (void)h;
-    uint64_t bpt = (uint64_t)embd * ff / 32u * 18u;
+    uint64_t bpt;
+    if (ff % 32 || !hx_tile_bytes(ff, embd, 576, 1, &bpt)) return AEE_EBADPARM;
     if (!w || !x || !y) return AEE_EBADPARM;
-    if (wLen < (int)(3u * bpt) || xLen < (int)embd || yLen < (int)embd) return AEE_EBADPARM;
+    if (wLen < 0 || xLen < 0 || yLen < 0 || bpt > (uint64_t)wLen / 3u || (uint32_t)xLen < embd || (uint32_t)yLen < embd) return AEE_EBADPARM;
     float* gate = (float*)malloc((size_t)ff * sizeof(float));
     float* up = (float*)malloc((size_t)ff * sizeof(float));
     float* act = (float*)malloc((size_t)ff * sizeof(float));
@@ -335,9 +343,10 @@ AEEResult __QAIC_IMPL(hexora_npu_tiled_ffn_rep)(remote_handle64 h, const uint8* 
                                                const float* x, int xLen, float* y, int yLen,
                                                uint32 embd, uint32 ff, uint32 iters) {
     (void)h;
-    uint64_t bpt = (uint64_t)embd * ff / 32u * 18u;
+    uint64_t bpt;
+    if (ff % 32 || !hx_tile_bytes(ff, embd, 576, 1, &bpt)) return AEE_EBADPARM;
     if (!w || !x || !y || iters == 0) return AEE_EBADPARM;
-    if (wLen < (int)(3u * bpt) || xLen < (int)embd || yLen < (int)embd) return AEE_EBADPARM;
+    if (wLen < 0 || xLen < 0 || yLen < 0 || bpt > (uint64_t)wLen / 3u || (uint32_t)xLen < embd || (uint32_t)yLen < embd) return AEE_EBADPARM;
     float* gate = (float*)malloc((size_t)ff * sizeof(float));
     float* up = (float*)malloc((size_t)ff * sizeof(float));
     float* act = (float*)malloc((size_t)ff * sizeof(float));
@@ -407,7 +416,6 @@ static int tiled_matvec_hvx_q8_padded(const uint8_t* __restrict W, const float* 
         __fp16 h = (__fp16)d;
         __builtin_memcpy(&b->d_f16, &h, 2);
     }
-    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     for (uint32 ct = 0; ct < nct; ++ct) {
         HVX_Vector acc = Q6_V_vzero();
         for (uint32 kt = 0; kt < nk; ++kt) {
@@ -416,10 +424,10 @@ static int tiled_matvec_hvx_q8_padded(const uint8_t* __restrict W, const float* 
             HVX_Vector v1 = *(const HVX_Vector *)(tile + 128u);
             HVX_Vector v2 = *(const HVX_Vector *)(tile + 256u);
             HVX_Vector v3 = *(const HVX_Vector *)(tile + 384u);
-            HVX_VectorPair w0 = unpack_4bit_x2(v0, mask_h4);
-            HVX_VectorPair w1 = unpack_4bit_x2(v1, mask_h4);
-            HVX_VectorPair w2 = unpack_4bit_x2(v2, mask_h4);
-            HVX_VectorPair w3 = unpack_4bit_x2(v3, mask_h4);
+            HVX_VectorPair w0 = hx_unpack_row_words(v0);
+            HVX_VectorPair w1 = hx_unpack_row_words(v1);
+            HVX_VectorPair w2 = hx_unpack_row_words(v2);
+            HVX_VectorPair w3 = hx_unpack_row_words(v3);
             int32_t a0, b0, a1, b1, a2, b2, a3, b3;
             const int8_t* q = qb[kt].q;
             __builtin_memcpy(&a0, q + 0, 4);  __builtin_memcpy(&b0, q + 4, 4);
@@ -492,12 +500,14 @@ AEEResult __QAIC_IMPL(hexora_npu_slab_ffn)(remote_handle64 h, uint32 slot, const
     float* act = (float*)malloc((size_t)ff * sizeof(float));
     if (!gate || !up || !act) { free(gate); free(up); free(act); return AEE_ENOMEMORY; }
     const uint8_t* W = g_slab_w[slot];
-    tiled_matvec_hvx_q8_padded(W, x, gate, embd, ff);
-    tiled_matvec_hvx_q8_padded(W + bpt_tiles * 640u, x, up, embd, ff);
-    for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
-    tiled_matvec_hvx_q8_padded(W + 2u * bpt_tiles * 640u, act, y, ff, embd);
+    int ok = tiled_matvec_hvx_q8_padded(W, x, gate, embd, ff)
+          && tiled_matvec_hvx_q8_padded(W + bpt_tiles * 640u, x, up, embd, ff);
+    if (ok) {
+        for (uint32 i = 0; i < ff; ++i) act[i] = silu_f32(gate[i]) * up[i];
+        ok = tiled_matvec_hvx_q8_padded(W + 2u * bpt_tiles * 640u, act, y, ff, embd);
+    }
     free(gate); free(up); free(act);
-    return AEE_SUCCESS;
+    return ok ? AEE_SUCCESS : AEE_EFAILED;
 }
 
 #include "hexora_dense_impl.c"

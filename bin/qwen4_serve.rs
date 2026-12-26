@@ -193,7 +193,8 @@ fn main() {
     let model_path = Path::new(&args[1]);
     let experts_dir = Path::new(&args[2]);
     let port: u16 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8080);
-    let mut model = match Qwen4Model::new(model_path, experts_dir, 1024) {
+    let ctx=std::env::var("HEXORA_CTX").ok().and_then(|s|s.parse::<usize>().ok()).filter(|&n|n>0).unwrap_or(1024);
+    let mut model = match Qwen4Model::new(model_path, experts_dir, ctx) {
         Ok(m) => m,
         Err(e) => { eprintln!("SERVE_OPEN_FAIL {e}"); std::process::exit(1); }
     };
@@ -242,9 +243,12 @@ fn main() {
         let body = &buf[he..buf.len().min(he + content_len)];
         if let Ok(required) = std::env::var("MOTEUR_API_KEY") {
             if !required.is_empty() {
-                let head_l = head.to_lowercase();
-                let ok = head_l.contains(&format!("authorization: bearer {}", required.to_lowercase()))
-                    || head_l.contains(&format!("x-api-key: {}", required.to_lowercase()));
+                let ok = head.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(name,val)| {
+                    let val = val.trim();
+                    if name.eq_ignore_ascii_case("x-api-key") { return val == required; }
+                    if !name.eq_ignore_ascii_case("authorization") { return false; }
+                    val.split_once(' ').is_some_and(|(scheme,token)| scheme.eq_ignore_ascii_case("bearer") && token.trim() == required)
+                });
                 if !ok {
                     send(&mut stream, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}");
                     continue;
@@ -252,7 +256,7 @@ fn main() {
             }
         }
         if method == "GET" && (path == "/health" || path == "/v1/health") {
-            send(&mut stream, "200 OK", "{\"status\":\"ok\"}");
+            send(&mut stream, "200 OK", "{\"status\":\"ok\",\"engine\":\"hexora\",\"tool_protocol\":\"text\",\"max_tokens\":128}");
         } else if method == "GET" && path == "/v1/models" {
             let b = format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"hexora\"}}]}}", json_escape(&model_id));
             send(&mut stream, "200 OK", &b);
@@ -278,11 +282,19 @@ fn main() {
                 }
                 prompt.push_str("<|im_start|>assistant\n");
             }
-            let ids = model.tokenizer.encode(&prompt, false);
+            let ids = match model.tokenizer.try_encode(&prompt, false) { Ok(v) => v, Err(e) => { send(&mut stream, "400 Bad Request", &format!("{{\"error\":{{\"message\":\"{}\"}}}}", json_escape(&e))); continue; } };
             if ids.is_empty() {
                 send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"empty prompt\",\"type\":\"invalid_request_error\"}}");
                 continue;
             }
+            if ids.len()>=ctx {
+                send(&mut stream,"400 Bad Request",r#"{"error":{"message":"prompt exceeds Hexora context"}}"#);
+                continue;
+            }
+            let max_tokens=max_tokens.min(ctx-ids.len());
+            let start_dense=moteur::npu::batch_stats();
+            let prior=moteur::npu::group_stats();
+            let prior_fallbacks=moteur::npu::stats().2;
             model.reset();
             let t0 = Instant::now();
             let mut logits = Vec::new();
@@ -307,7 +319,7 @@ fn main() {
                 for step in 0..max_tokens {
                     let next = sample(&logits, temperature, top_p, seed);
                     seed = seed.wrapping_add(1);
-                    if next == model.tokenizer.eos_id { break; }
+                    if model.tokenizer.is_eog(next) { break; }
                     out_ids.push(next);
                     let full = model.tokenizer.decode(&out_ids);
                     if full.len() > sent_len && full.is_char_boundary(sent_len) {
@@ -330,9 +342,11 @@ fn main() {
                 if let Some(e) = decode_failed {
                     let msg = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
                     let _ = stream.write_all(msg.as_bytes());
+                    continue;
                 }
+                let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
                 let done = format!(
-                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n",
                     json_escape(&model_id)
                 );
                 let _ = stream.write_all(done.as_bytes());
@@ -343,7 +357,7 @@ fn main() {
             for step in 0..max_tokens {
                 let next = sample(&logits, temperature, top_p, seed);
                 seed = seed.wrapping_add(1);
-                if next == model.tokenizer.eos_id { break; }
+                if model.tokenizer.is_eog(next) { break; }
                 out_ids.push(next);
                 if step + 1 < max_tokens {
                     match model.forward_token(next) {
@@ -359,8 +373,18 @@ fn main() {
             let text = model.tokenizer.decode(&out_ids);
             let ms = t0.elapsed().as_millis();
             println!("CHAT_OK prompt_tokens={} out_tokens={} ms={ms}", ids.len(), out_ids.len());
+            let end_dense=moteur::npu::batch_stats();
+            let batches=end_dense.0-start_dense.0;
+            let dma=end_dense.1-start_dense.1;
+            let bad=end_dense.2-start_dense.2;
+            let protected=end_dense.3-start_dense.3;
+            let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
+            let now=moteur::npu::group_stats();
+            let groups=now.0-prior.0;
+            let errors=now.1-prior.1;
+            let fallbacks=moteur::npu::stats().2-prior_fallbacks;
             let resp = format!(
-                "{{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                "{{\"hexora\":{{\"dense_batches\":{batches},\"dma_batches\":{dma},\"dense_errors\":{bad},\"sensitive_cpu\":{protected},\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 json_escape(&model_id), json_escape(&text), ids.len(), out_ids.len(), ids.len() + out_ids.len()
             );
             send(&mut stream, "200 OK", &resp);

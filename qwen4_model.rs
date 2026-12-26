@@ -212,6 +212,7 @@ impl Qwen4Model {
         let logits = self.ws.matvec("output.weight", &cur)?;
         t_head += _th.elapsed();
         if prof {
+            eprintln!("HX_PHASE pos={pos} emb={} ple={} hc1={} core={} hc2={} moe={} head={}",t_emb.as_micros(),t_ple.as_micros(),t_hc1.as_micros(),t_core.as_micros(),t_hc2.as_micros(),t_moe.as_micros(),t_head.as_micros());
             eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
                 t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
                 t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
@@ -291,7 +292,7 @@ impl Engine for Qwen4Engine {
         } else {
             Tokenizer::chatml(None, &request.prompt)
         };
-        let ids = self.model.tokenizer.encode(&text, false);
+        let ids = self.model.tokenizer.try_encode(&text, false).map_err(EngineError::InvalidRequest)?;
         if ids.is_empty() { return Err(EngineError::InvalidRequest("empty prompt".into())); }
         let cfg: GenerationConfig = request.config;
         if cfg.max_tokens == 0 {
@@ -307,7 +308,7 @@ impl Engine for Qwen4Engine {
         let mut sent_len = 0usize;
         for step in 0..cfg.max_tokens.max(1) {
             let next = sample_logits(&logits, cfg.temperature, 0.95, 42 + step as u64);
-            if next == self.model.tokenizer.eos_id { break; }
+            if self.model.tokenizer.is_eog(next) { break; }
             out_ids.push(next);
             let full = self.model.tokenizer.decode(&out_ids);
             if full.len() > sent_len && full.is_char_boundary(sent_len) {

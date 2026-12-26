@@ -34,12 +34,21 @@ pub fn moe_block(
     let logits = ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?;
     if logits.len() != n_expert { return Err(format!("router produced {} logits, expected {n_expert}", logits.len())); }
     let routes = moe_top_k(&logits, n_used);
+    crate::expert_trace::record(layer, &routes);
 
     // 2. routed experts (weighted sum)
     let mut out = vec![0.0f32; e];
     let npu_ready = crate::npu::available();
-    for &(ex, wt) in &routes {
-        let y = if npu_ready {
+    let grouped = if npu_ready && crate::npu::group_requested() {
+        let ids:Vec<u32>=routes.iter().map(|r| r.0 as u32).collect();
+        let layers=ws.gguf.str("general.architecture")
+            .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
+        crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff)
+    } else {None};
+    for (rank,&(ex, wt)) in routes.iter().enumerate() {
+        let y = if let Some(batch)=&grouped {
+            batch[rank*e..(rank+1)*e].to_vec()
+        } else if npu_ready {
             let stride = experts.expert_stride();
             let path = experts.path_str();
             let off = (ex * stride) as u64;
@@ -60,6 +69,13 @@ pub fn moe_block(
         } else {
             experts.ffn(ex, xn)?
         };
+        let y = if npu_ready && std::env::var("HEXORA_NPU_EXPERT_CHECK").ok().as_deref() == Some("1") {
+            let reference = experts.ffn(ex, xn)?;
+            if y.len() != reference.len() || !y.iter().zip(&reference).all(|(a,b)| a.to_bits() == b.to_bits()) {
+                crate::npu::note_fallback();
+                reference
+            } else { y }
+        } else { y };
         if y.len() != e { return Err(format!("expert {ex}: output {} != {e}", y.len())); }
         for i in 0..e { out[i] += wt * y[i]; }
     }
@@ -70,8 +86,10 @@ pub fn moe_block(
     let mut dot = 0.0f64;
     for i in 0..e { dot += sh_gate_w[i] as f64 * xn[i] as f64; }
     let shared_gate = sigmoid(dot as f32);
-    let gate = ws.matvec(&format!("{p}.ffn_gate_shexp.weight"), xn)?;
-    let up = ws.matvec(&format!("{p}.ffn_up_shexp.weight"), xn)?;
+    let [gate, up] = ws.projections([
+        format!("{p}.ffn_gate_shexp.weight"),
+        format!("{p}.ffn_up_shexp.weight"),
+    ],xn)?;
     // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
     let shared_ff = gate.len();
     if shared_ff == 0 || up.len() != shared_ff {

@@ -51,10 +51,78 @@ impl WeightStore {
         self.map.slice(start, row_len as usize).ok_or_else(|| format!("{name}: row outside mapped file"))
     }
 
+    fn protected(name:&str,cols:usize)->bool {
+        (cols==256 && name.contains("hc_") && name.ends_with("_up.weight"))
+            || name.ends_with(".attn_output.weight")
+    }
+
+    fn try_batch<const N:usize>(&self,names:&[String;N],x:&[f32])->Option<[Vec<f32>;N]> {
+        let mut sizes=[0usize;N];
+        let mut handles=[0i32;N];
+        let cols=x.len();
+        if cols<32 || cols%32!=0 {return None;}
+        for (i,name) in names.iter().enumerate() {
+            let t=self.tensor_info(name).ok()?;
+            if t.dims.len()!=2 || t.dims[0]!=cols as u64 || Self::protected(name,cols) ||
+                !matches!(t.ty,crate::quant::GGML_TYPE_Q4_0|crate::quant::GGML_TYPE_Q4_K|crate::quant::GGML_TYPE_Q6_K) {return None;}
+            let rows=usize::try_from(t.dims[1]).ok()?;
+            if rows<32 || rows.checked_mul(cols)?<65536 {return None;}
+            let bytes=usize::try_from(row_bytes(t.ty,cols as u64)?).ok()?.checked_mul(rows)?;
+            let data=self.tensor_bytes(name).ok()?.get(..bytes)?;
+            sizes[i]=rows;
+            let mut cache=self.npu_handles.lock().ok()?;
+            let h=*cache.entry(name.clone()).or_insert_with(||crate::npu::dense_register(t.ty,rows,cols,data).unwrap_or(-1));
+            if h<0 {crate::npu::note_batch_error();return None;}
+            handles[i]=h;
+        }
+        let total=sizes.iter().try_fold(0usize,|s,&r|s.checked_add(r))?;
+        let start=std::time::Instant::now();
+        let Some(flat)=crate::npu::batch(&handles,x,total,crate::npu::flag("HEXORA_DMA")) else {
+            crate::npu::note_batch_error(); return None;
+        };
+        if crate::npu::flag("HEXORA_PROF") {
+            eprintln!("HX_BATCH names={} cols={} rows={} dma={} us={}",names.join(","),cols,total,crate::npu::flag("HEXORA_DMA"),start.elapsed().as_micros());
+        }
+        let mut pos=0;
+        Some(std::array::from_fn(|i|{let a=pos;pos+=sizes[i];flat[a..pos].to_vec()}))
+    }
+
+    pub fn projections<const N:usize>(&self,names:[String;N],x:&[f32])->Result<[Vec<f32>;N],String> {
+        let candidate=if crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+            self.try_batch(&names,x)
+        } else {None};
+        if let Some(batch)=candidate {
+            if !crate::npu::flag("HEXORA_NPU_DENSE_CHECK") && !crate::npu::flag("HEXORA_BATCH_CHECK") {
+                return Ok(batch);
+            }
+            for (i,name) in names.iter().enumerate() {
+                let serial=self.matvec(name,x)?;
+                if serial.len()!=batch[i].len() || !serial.iter().zip(&batch[i]).all(|(a,b)|a.to_bits()==b.to_bits()) {
+                    crate::npu::note_batch_error();
+                    return Err(format!("dense batch mismatch at {name}"));
+                }
+            }
+            return Ok(batch);
+        }
+        let mut out=std::array::from_fn(|_|Vec::new());
+        for (i,name) in names.iter().enumerate() {out[i]=self.matvec(name,x)?;}
+        Ok(out)
+    }
+
     /// Matrix-vector product with a lazily dequantized row-major tensor:
     /// tensor dims [cols, rows] (GGML ne0=cols), y[r] = dot(row r, x).
     /// Large products are split over CPU threads (rows are independent).
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+        if !crate::npu::flag("HEXORA_PROF") {return self.project_one(name,x);}
+        let start=std::time::Instant::now();
+        let before=crate::npu::dense_stats();
+        let result=self.project_one(name,x);
+        eprintln!("HX_MATRIX name={} cols={} us={} dense_calls={} ok={}",name,x.len(),start.elapsed().as_micros(),
+            crate::npu::dense_stats().1-before.1,result.is_ok());
+        result
+    }
+
+    fn project_one(&self, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {
         let t = self.tensor_info(name)?;
         let cols = *t.dims.first().ok_or_else(|| format!("{name}: no dims"))? as usize;
         if x.len() != cols { return Err(format!("{name}: cols {cols} != input {}", x.len())); }
@@ -69,7 +137,10 @@ impl WeightStore {
         let data = &data[..rows * row_len];
         // Dense HTP path (HEXORA_NPU=1): tensor tiled once into host rpcmem and
         // mapped zero-copy into the DSP, then dense matvec by handle.
-        if crate::npu::dense_requested()
+        let protect=crate::npu::dense_requested() && Self::protected(name,cols)
+            && (crate::npu::flag("HEXORA_SENSITIVE_CPU") || (crate::npu::flag("HEXORA_DENSE_BATCH") && std::env::var("HEXORA_SENSITIVE_CPU").as_deref()!=Ok("0")));
+        if protect {crate::npu::note_sensitive();}
+        if !protect && crate::npu::dense_requested()
             && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0)
             && rows >= 32 && cols >= 32 && rows.saturating_mul(cols) >= 65_536
         {
@@ -96,12 +167,17 @@ impl WeightStore {
                             }
                             let (mut num, mut den, mut mx) = (0.0f64, 0.0f64, 0.0f64);
                             for r in 0..rows {
-                                let d = (y[r] - yc[r]) as f64;
+                                let d = y[r] as f64 - yc[r] as f64;
                                 num += d * d; den += (yc[r] as f64) * (yc[r] as f64);
                                 mx = mx.max(d.abs());
                             }
+                            if yc.iter().any(|v|!v.is_finite()) {return Err(format!("nonfinite CPU reference {name}"));}
                             let rel = (num / den.max(1e-30)).sqrt();
                             eprintln!("HEXORA_NPU_DENSE_CHECK {name} ty={} rows={rows} cols={cols} rel={rel:.3e} max={mx:.3e}", crate::quant::type_name(ty));
+                            if !yc.iter().zip(&y).all(|(a,b)| a.to_bits() == b.to_bits()) {
+                                crate::npu::note_fallback();
+                                return Ok(yc);
+                            }
                         }
                         return Ok(y);
                     }
@@ -220,5 +296,19 @@ mod tests {
         let owner = p.parent().unwrap().join("q4_owner_test");
         std::fs::create_dir_all(&owner).unwrap();
         let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod sensitive_tests {
+    use super::WeightStore;
+    #[test]
+    fn protected_names() {
+        for name in ["blk.0.hc_attn_up.weight","blk.39.hc_ffn_up.weight","output_hc_up.weight"] {
+            assert!(WeightStore::protected(name,256));
+            assert!(!WeightStore::protected(name,2048));
+        }
+        assert!(WeightStore::protected("blk.7.attn_output.weight",2048));
+        assert!(!WeightStore::protected("blk.1.ffn_up_shexp.weight",256));
     }
 }

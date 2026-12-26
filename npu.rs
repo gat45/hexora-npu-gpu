@@ -8,6 +8,25 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static DMA_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BATCH_ERRORS: AtomicU64 = AtomicU64::new(0);
+static PROTECTED: AtomicU64 = AtomicU64::new(0);
+pub fn batch_stats()->(u64,u64,u64,u64) {
+    (BATCHES.load(Ordering::Relaxed),DMA_BATCHES.load(Ordering::Relaxed),
+     BATCH_ERRORS.load(Ordering::Relaxed),PROTECTED.load(Ordering::Relaxed))
+}
+pub fn flag(name:&str)->bool { std::env::var(name).as_deref()==Ok("1") }
+pub fn note_sensitive(){PROTECTED.fetch_add(1,Ordering::Relaxed);}
+pub fn note_batch_error(){BATCH_ERRORS.fetch_add(1,Ordering::Relaxed);}
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+static GROUP_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub fn group_stats() -> (u64,u64) {
+    (GROUPS.load(Ordering::Relaxed),GROUP_ERRORS.load(Ordering::Relaxed))
+}
+pub fn group_requested() -> bool {
+    std::env::var("HEXORA_BANK_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)>0
+}
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAILS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -57,7 +76,9 @@ mod imp {
     type DenseMvFn = unsafe extern "C" fn(c_int, *const f32, *mut f32) -> c_int;
     type ExpFileFn = unsafe extern "C" fn(*const c_char, i64, c_int, *const f32, c_int, c_int, *mut f32) -> c_int;
 
-    struct Client { ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
+    type GroupFn = unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
+    type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
+    struct Client { batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -94,8 +115,36 @@ mod imp {
                 return None;
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
-            Some(Client { ffn, close, dense_reg, dense_mv, exp_file })
+            Some(Client { batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_mv, exp_file })
         }).as_ref()
+    }
+
+    pub fn batch(handles:&[i32], x:&[f32], total:usize, dma:bool)->Option<Vec<f32>> {
+        let f=init()?.batch?;
+        if !(2..=8).contains(&handles.len()) || total>i32::MAX as usize || x.len()>i32::MAX as usize {return None;}
+        let mut out=vec![0.0f32;total];
+        let _lock=LOCK.lock().ok()?;
+        let rc=unsafe {f(handles.as_ptr(),handles.len() as i32,x.as_ptr(),x.len() as i32,out.as_mut_ptr(),total as i32,dma as i32)};
+        if rc!=0 || !out.iter().all(|v|v.is_finite()) {return None;}
+        DENSE_CALLS.fetch_add(1,Ordering::Relaxed);
+        BATCHES.fetch_add(1,Ordering::Relaxed);
+        if dma {DMA_BATCHES.fetch_add(1,Ordering::Relaxed);}
+        Some(out)
+    }
+    pub fn group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
+        let f=init()?.group?;
+        let path=CString::new(path).ok()?;
+        let len=ids.len().checked_mul(x.len())?;
+        if ids.is_empty() || ids.len()>8 || layer>=layers || x.is_empty() ||
+            [len, layers, stride, ff].iter().any(|&v| v>i32::MAX as usize) {return None;}
+        let mut y=vec![0.0f32;len];
+        let _guard=LOCK.lock().ok()?;
+        let rc=unsafe {f(path.as_ptr(),layer as i32,layers as i32,ids.as_ptr(),ids.len() as i32,
+            stride as i32,x.as_ptr(),x.len() as i32,ff as i32,y.as_mut_ptr())};
+        if rc!=0 || !y.iter().all(|v| v.is_finite()) {return None;}
+        GROUPS.fetch_add(1,Ordering::Relaxed);
+        CALLS.fetch_add(1,Ordering::Relaxed);
+        Some(y)
     }
 
     pub fn available() -> bool {
@@ -105,7 +154,7 @@ mod imp {
 
     pub fn tiled_ffn(w: &[u8], x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
-        if embd == 0 || ff == 0 { return Err("dimensions nulles".into()); }
+        if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || w.len() > i32::MAX as usize { return Err("dimensions expert invalides".into()); }
         let need = embd.checked_mul(ff).and_then(|v| v.checked_div(32)).and_then(|v| v.checked_mul(18)).and_then(|v| v.checked_mul(3))
             .ok_or_else(|| "taille expert overflow".to_string())?;
         if w.len() < need { return Err(format!("poids expert {} < {}", w.len(), need)); }
@@ -118,6 +167,10 @@ mod imp {
         if rc != 0 {
             FAILS.fetch_add(1, Ordering::Relaxed);
             return Err(format!("hexora_client_ffn rc={rc}"));
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie NPU non finie".into());
         }
         Ok(y)
     }
@@ -132,7 +185,7 @@ mod imp {
     pub fn dense_register(ty: u32, rows: usize, cols: usize, src: &[u8]) -> Result<i32, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.dense_reg { Some(f) => f, None => return Err("client sans dense_register".into()) };
-        if rows == 0 || cols == 0 { return Err("dimensions nulles".into()); }
+        if rows == 0 || cols == 0 || rows > i32::MAX as usize || cols > i32::MAX as usize || src.len() > i32::MAX as usize { return Err("dimensions invalides".into()); }
         let _g = LOCK.lock().map_err(|_| "verrou NPU empoisonne".to_string())?;
         let rc = unsafe {
             (f)(ty as c_int, rows as c_int, cols as c_int, src.as_ptr() as *const c_void, src.len() as c_int)
@@ -145,7 +198,9 @@ mod imp {
     pub fn tiled_ffn_file(path: &str, off: u64, bytes: usize, x: &[f32], embd: usize, ff: usize) -> Result<Vec<f32>, String> {
         let c = match init() { Some(c) => c, None => return Err("NPU indisponible".into()) };
         let f = match c.exp_file { Some(f) => f, None => return Err("client sans expert_file_ffn".into()) };
-        if embd == 0 || ff == 0 || bytes == 0 { return Err("dimensions nulles".into()); }
+        if embd == 0 || ff == 0 || embd % 32 != 0 || ff % 32 != 0 || x.len() != embd || embd > i32::MAX as usize || ff > i32::MAX as usize || bytes > i32::MAX as usize || off > i64::MAX as u64 { return Err("dimensions expert invalides".into()); }
+        let need = embd.checked_mul(ff).and_then(|v| (v / 32).checked_mul(54)).ok_or("taille expert overflow")?;
+        if bytes != need { return Err("taille expert fichier invalide".into()); }
         let cp = match CString::new(path) { Ok(c) => c, Err(_) => return Err("chemin invalide".into()) };
         let mut y = vec![0.0f32; embd];
         let _g = LOCK.lock().map_err(|_| "verrou NPU empoisonne".to_string())?;
@@ -154,6 +209,10 @@ mod imp {
             (f)(cp.as_ptr(), off as i64, bytes as c_int, x.as_ptr(), embd as c_int, ff as c_int, y.as_mut_ptr())
         };
         if rc != 0 { FAILS.fetch_add(1, Ordering::Relaxed); return Err(format!("hexora_client_expert_file_ffn rc={rc}")); }
+        if y.iter().any(|v| !v.is_finite()) {
+            FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie NPU non finie".into());
+        }
         Ok(y)
     }
 
@@ -169,6 +228,10 @@ mod imp {
             DENSE_FAILS.fetch_add(1, Ordering::Relaxed);
             return Err(format!("hexora_client_dense_matvec rc={rc}"));
         }
+        if y.iter().any(|v| !v.is_finite()) {
+            DENSE_FAILS.fetch_add(1, Ordering::Relaxed);
+            return Err("sortie dense NPU non finie".into());
+        }
         DENSE_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(y)
     }
@@ -177,6 +240,8 @@ mod imp {
 #[cfg(not(target_os = "android"))]
 mod imp {
     pub fn available() -> bool { false }
+    pub fn batch(_: &[i32],_: &[f32],_: usize,_: bool)->Option<Vec<f32>>{None}
+    pub fn group(_: &str,_:usize,_:usize,_:&[u32],_:usize,_:&[f32],_:usize)->Option<Vec<f32>> {None}
     pub fn tiled_ffn(_w: &[u8], _x: &[f32], _embd: usize, _ff: usize) -> Result<Vec<f32>, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -194,3 +259,11 @@ mod imp {
 }
 
 pub use imp::{available, shutdown, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
+
+pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
+    let v=imp::group(path,layer,layers,ids,stride,x,ff);
+    if v.is_none() { GROUP_ERRORS.fetch_add(1,Ordering::Relaxed); }
+    v
+}
+
+pub use imp::batch;
