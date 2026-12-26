@@ -465,8 +465,12 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
         if (need <= HEX_DQ_BYTES && dq_init() == 0) {
             memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)e->cols * sizeof(float));
             uint8_t rsp[192];
+            uint32_t dkind = (uint32_t)e->kind;
+            const char* hmx = getenv("HEXORA_HMX");
+            if ((e->kind == 0 || e->kind == 1) && hmx && *hmx && strcmp(hmx, "0") != 0)
+                dkind += 8u;
             if (dq_call(3u, e->dsp_slot, (uint32_t)e->cols, (uint32_t)e->rows,
-                        (uint32_t)e->kind, (uint32_t)need, rsp) == 0) {
+                        dkind, (uint32_t)need, rsp) == 0) {
                 memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)e->rows * sizeof(float));
                 return 0;
             }
