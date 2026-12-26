@@ -444,15 +444,27 @@ static int fexp_read(const char* path, void* base, int bytes, long long off) {
     return have==bytes?0:-2;
 }
 
-static int compact_map(FEnt* e,uint64_t need) {
+// Allocate staging, load and validate weights, flush host cache, then map
+// into FastRPC and DSP. A failed unmap quarantines the entry (used=2) and the
+// buffer is never freed while the DSP may still see it.
+static int compact_map_loaded(FEnt* e,uint64_t need,const void* src,size_t len) {
+    if (len > need) return -2;
     uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
     if (!base) return -3;
+    if (src && len) memcpy(base, src, len);
+    dense_flush_range(base, (size_t)len);
     int fd = rpcmem_to_fd(base);
     if (fd < 0) { rpcmem_free(base); return -4; }
     if (fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED) != 0) { rpcmem_free(base); return -5; }
     uint32_t slot = 0;
-    if (hexora_npu_dense_map_nc(g_h, fd, alloc, &slot) != 0) { fastrpc_munmap(g_domain, fd, base, (size_t)alloc); rpcmem_free(base); return -6; }
+    if (hexora_npu_dense_map_nc(g_h, fd, alloc, &slot) != 0) {
+        if (!fastrpc_munmap(g_domain, fd, base, (size_t)alloc)) rpcmem_free(base);
+        else {
+            e->base = base; e->fd = fd; e->size = alloc; e->used = 2;
+        }
+        return -6;
+    }
     e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
     return 0;
 }
@@ -466,10 +478,8 @@ int hexora_client_ffn(const void* w,int wlen,const float* x,int embd,int ff,floa
     if (!g_h && hexora_client_open()) return -1;
     FEnt* e=&compact_staging;
     if (!fexp_retire(e)) return -8;
-    int rc=compact_map(e,(uint64_t)wlen+4096u);
+    int rc=compact_map_loaded(e,(uint64_t)wlen+4096u,w,(size_t)wlen);
     if (rc) return rc;
-    memcpy(e->base,w,(size_t)wlen);
-    dense_flush_range(e->base,(size_t)wlen);
     return hexora_npu_dense_ffn576(g_h,e->dsp_slot,x,embd,y,embd,(uint32_t)embd,(uint32_t)ff);
 }
 
@@ -486,32 +496,53 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
     int cacheable = fexp_capacity > 0;
     if (cacheable && (stat(path,&before)!=0 || !S_ISREG(before.st_mode) ||
         (uint64_t)off > (uint64_t)before.st_size || (uint64_t)bytes > (uint64_t)before.st_size-(uint64_t)off)) return -7;
-    int pick = 0;
+    int pick = -1, free_idx = -1, quarantine_idx = -1;
+    int slots = fexp_capacity > 0 ? fexp_capacity : 1; // one staging slot when disabled
     uint64_t oldest = UINT64_MAX;
-    for (int i=0;i<fexp_capacity;++i) {
+    for (int i=0;i<slots;++i) {
         FEnt* e=&g_fexp[i];
+        if (e->used == 0) { if (free_idx < 0) free_idx = i; continue; }
+        if (e->used == 2) { if (quarantine_idx < 0) quarantine_idx = i; continue; }
+        if (e->used != 1) continue;
         if (e->valid && e->off==off && e->bytes==bytes && same_file(&before,&e->identity)) {
             e->stamp=++g_fexp_clock; ++fexp_hits; fexp_report();
             int rc=(int)hexora_npu_dense_ffn576(g_h,e->dsp_slot,x,embd,y,embd,(uint32_t)embd,(uint32_t)ff);
             if (rc) e->valid=0;
             return rc;
         }
-        if (!e->valid) { if (oldest != 0) { pick=i; oldest=0; } }
-        else if (oldest!=0 && e->stamp<oldest) { oldest=e->stamp; pick=i; }
+        if (!e->valid || e->stamp < oldest) { oldest = e->stamp; pick = i; }
     }
+    // Prefer FREE, then READY LRU; QUARANTINE only when nothing else exists
+    // (allows host-side unmap retry without selecting it ahead of free slots).
+    if (free_idx >= 0) pick = free_idx;
+    else if (pick < 0 && quarantine_idx >= 0) pick = quarantine_idx;
+    if (pick < 0) return -9;
     ++fexp_misses;
     FEnt* e = &g_fexp[pick];
     if (!fexp_retire(e)) return -8;
-    int rc_map=compact_map(e,need);
-    if (rc_map) return rc_map;
-    if (fexp_read(path, e->base, bytes, off) != 0) {
-        /* Mapping remains allocated; never mark it free while retaining base. */
-        e->off = -1; e->bytes = 0;
-        return -7;
+    // Proposed safe order: allocate, load UFS, validate identity, flush host
+    // cache, then publish to FastRPC and DSP.
+    uint64_t alloc = (need + 4095u) & ~(uint64_t)4095u;
+    void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
+    if (!base) return -3;
+    int fd = rpcmem_to_fd(base);
+    if (fd < 0) { rpcmem_free(base); return -4; }
+    if (fexp_read(path, base, bytes, off) != 0) { rpcmem_free(base); return -7; }
+    if (cacheable && (stat(path,&after)!=0 || !same_file(&before,&after))) {
+        rpcmem_free(base); return -7;
     }
+    dense_flush_range(base, (size_t)bytes);
+    if (fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED) != 0) {
+        rpcmem_free(base); return -5;
+    }
+    uint32_t slot = 0;
+    if (hexora_npu_dense_map_nc(g_h, fd, alloc, &slot) != 0) {
+        if (!fastrpc_munmap(g_domain, fd, base, (size_t)alloc)) rpcmem_free(base);
+        else { e->base = base; e->fd = fd; e->size = alloc; e->used = 2; }
+        return -6;
+    }
+    e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot; e->used = 1;
     fexp_bytes += (uint64_t)bytes; fexp_report();
-    if (cacheable && (stat(path,&after)!=0 || !same_file(&before,&after))) return -7;
-    dense_flush_range(e->base, (size_t)bytes);
     e->off = off; e->bytes = bytes; e->stamp = ++g_fexp_clock;
     int rc = (int)hexora_npu_dense_ffn576(g_h, e->dsp_slot, x, embd, y, embd, (uint32_t)embd, (uint32_t)ff);
     if (!rc && cacheable) { e->identity=before; e->valid=1; }
