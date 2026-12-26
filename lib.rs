@@ -13,6 +13,7 @@ pub mod gguf;
 pub mod infer;
 pub mod mmap;
 pub mod moe;
+pub mod npu;
 pub mod planner;
 pub mod ple;
 pub mod pressure;

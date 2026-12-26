@@ -105,9 +105,12 @@ impl Model {
             let elems = t.elements() as usize;
             let spec = crate::quant::type_spec(t.ty).ok_or_else(|| format!("{}: unsupported quant type {}", t.name, t.ty))?;
             let nbytes = ((t.elements() + spec.block - 1) / spec.block * spec.bytes) as usize;
-            total_bytes = total_bytes.saturating_add(nbytes as u64);
+            // Dense CPU storage is f32 (4 bytes/element), not the quantized size.
+            let dense_bytes = (elems as u64).checked_mul(4).ok_or_else(|| format!("{}: element count overflow", t.name))?;
+            total_bytes = total_bytes.checked_add(dense_bytes)
+                .ok_or_else(|| "model weight byte count overflow".to_string())?;
             if total_bytes > max_weight_bytes {
-                return Err(format!("model weights exceed dense CPU limit ({max_weight_bytes} bytes)"));
+                return Err(format!("model dense f32 weights exceed CPU limit ({max_weight_bytes} bytes) at {}", t.name));
             }
             let bytes = read_exact_at(&mut f, g.data_offset + t.offset, nbytes)?;
             let data = dequantize(t.ty, &bytes, elems).map_err(|e| format!("{}: {e}", t.name))?;

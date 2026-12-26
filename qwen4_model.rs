@@ -1,4 +1,4 @@
-//! Full qwen4exp 40-layer forward assembly over streamed weights:
+﻿//! Full qwen4exp 40-layer forward assembly over streamed weights:
 //! token embedding (Q4_K) -> 4 hyper-connection streams -> per layer
 //! [PLE if layer 1] -> HC mix -> SSM/GDN or full attention -> HC combine ->
 //! HC mix FFN -> MoE (top-8 experts from tiled files + shared expert) ->
@@ -153,19 +153,34 @@ impl Qwen4Model {
         let dm = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         let d = hc * dm;
+        let prof = std::env::var("HEXORA_PROF").map(|v| v == "1").unwrap_or(false);
+        let mut t_emb = std::time::Duration::ZERO;
+        let mut t_ple = std::time::Duration::ZERO;
+        let mut t_hc1 = std::time::Duration::ZERO;
+        let mut t_core = std::time::Duration::ZERO;
+        let mut t_hc2 = std::time::Duration::ZERO;
+        let mut t_moe = std::time::Duration::ZERO;
+        let mut t_head = std::time::Duration::ZERO;
+        let _t0 = std::time::Instant::now();
         let emb = self.token_embedding(token)?;
+        t_emb += _t0.elapsed();
         self.tokens.push(token);
         let mut res = vec![0.0f32; d];
         for s in 0..hc { res[s * dm..(s + 1) * dm].copy_from_slice(&emb); }
         let pos = self.pos;
         for l in 0..self.cfg.n_layer {
             let p = format!("blk.{l}");
+            let _tp = std::time::Instant::now();
             if self.cfg.is_ple_layer(l) {
                 if let Some(ps) = self.ple_state.as_mut() {
                     ple_apply(&self.ws, &self.cfg, l, ps, &mut res, &self.tokens)?;
                 }
             }
+            t_ple += _tp.elapsed();
+            let _tc1 = std::time::Instant::now();
             let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), &res, Some(&format!("{p}.hc_attn_inject.weight")))?;
+            t_hc1 += _tc1.elapsed();
+            let _tcore = std::time::Instant::now();
             let out = if self.cfg.is_full_attention(l) {
                 if self.layers[l].attn.is_none() {
                     self.layers[l].attn = Some(AttnState::new(&self.cfg, self.max_ctx));
@@ -178,17 +193,29 @@ impl Qwen4Model {
                 ssm_step(&self.ws, &self.cfg, l, self.layers[l].ssm.as_mut().unwrap(), &mix)?
             };
             Self::hc_combine(&mut res, &out, &inj, hc, dm);
+            t_core += _tcore.elapsed();
 
+            let _tc2 = std::time::Instant::now();
             let (mix2, inj2) = self.hc_mix(&format!("{p}.hc_ffn"), &res, Some(&format!("{p}.hc_ffn_inject.weight")))?;
+            t_hc2 += _tc2.elapsed();
             // MoE block needs a shared borrow of expert layer; open first, then call
+            let _tmo = std::time::Instant::now();
             let _ = self.expert_layer(l)?;
             let experts = self.expert_layers[l].as_ref().unwrap();
             let r = moe_block(&self.ws, experts, l, &mix2, self.cfg.n_expert, self.cfg.n_used, self.cfg.expert_ff)?;
             Self::hc_combine(&mut res, &r.output, &inj2, hc, dm);
+            t_moe += _tmo.elapsed();
         }
         // final hyper-connection head mixer (no inject)
+        let _th = std::time::Instant::now();
         let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
         let logits = self.ws.matvec("output.weight", &cur)?;
+        t_head += _th.elapsed();
+        if prof {
+            eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
+                t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
+                t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
+        }
         self.pos += 1;
         Ok(logits)
     }
@@ -242,11 +269,12 @@ impl Qwen4Engine {
         pressure: PressureController,
     ) -> Result<Self, String> {
         let model = Qwen4Model::new(model_path, experts_dir, context_tokens)?;
+        let be = if crate::npu::available() { Backend::Htp } else { Backend::Cpu };
         let descriptor = EngineDescriptor {
             model_id: model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("qwen4").to_string(),
             architecture: model.cfg_arch().to_string(),
             quantization: "gguf+mixed".into(),
-            backend: Backend::Cpu,
+            backend: be,
             context_tokens: context_tokens as u32,
         };
         Ok(Self { descriptor, model, pressure })
@@ -265,12 +293,16 @@ impl Engine for Qwen4Engine {
         };
         let ids = self.model.tokenizer.encode(&text, false);
         if ids.is_empty() { return Err(EngineError::InvalidRequest("empty prompt".into())); }
+        let cfg: GenerationConfig = request.config;
+        if cfg.max_tokens == 0 {
+            sink(TokenEvent::Finished { tokens: 0 });
+            return Ok(());
+        }
         self.model.reset();
         let mut logits = Vec::new();
         for &id in &ids {
             logits = self.model.forward_token(id).map_err(EngineError::InvalidRequest)?;
         }
-        let cfg: GenerationConfig = request.config;
         let mut out_ids = Vec::new();
         let mut sent_len = 0usize;
         for step in 0..cfg.max_tokens.max(1) {
@@ -291,3 +323,4 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
 }
+

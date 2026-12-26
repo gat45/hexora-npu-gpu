@@ -1,10 +1,11 @@
 # Adaptive Q4_0 and Inkling instrumentation (experimental)
 
-Base: 8aee541a2df8a335c2aca32b5289543373fa61f9.
+Initial base: 8aee541a2df8a335c2aca32b5289543373fa61f9.
+Synchronized with upstream 938adbb4bc9721b72bf11eb00de6c2285cd76d58, preserving its newly uploaded NPU pipeline.
 No saved builds, history, model weights, or existing NPU generated files changed.
 
 ## Integration
-The Rust routed-expert gate/up/down path calls three native candidates:
+The Rust CPU/fallback routed-expert gate/up/down path calls three native candidates:
 repack (16 bytes), direct (nibbles), hybrid (tile-wise plane unpack + vectorisable across rows).
 The existing Rust reference stays intact. The tile is 576 bytes, no quantization
 change and no additional weight copy in the caller. FP32 order stays j then j+16,
@@ -79,13 +80,18 @@ trace only; 0% gain asserted on real model). Use the actual trace to decide.
 
 ## HVX limitations and attribution
 The hybrid C path includes a conditional 128-byte compiler-vector variant; it
-has NOT been compiled or run with Qualcomm SDK. The public IDL only provides
-ping/add: no dense_ffn or rpcmem expert pool in this snapshot. No new FastRPC
-method or skeleton ABI change, no assertion of real HVX performance.
+has NOT been compiled or run with Qualcomm SDK. The newly uploaded upstream
+contains dense_ffn, rpcmem, 640-byte padded Q4 tiles, and an existing multi-worker
+HVX implementation with Q8 activation quantization. It is preserved byte for byte.
+The strict FP32 CPU candidates are NOT numerically equivalent by construction to
+that Q8-activation algorithm; no dispatch between them is enabled in the DSP.
+There is no new FastRPC method or skeleton ABI change, no assertion of real HVX
+performance. The native selector is used on the CPU path or NPU error fallback.
 Experimental object build (new output directory only):
     HEXAGON_CC=/path/to/hexagon-clang sh npu/build_q4_v81.sh /tmp/new-hexora-v81-q4
 Requires the Qualcomm SDK/toolchain. Inspect disassembly and verify on Snapdragon
-before attaching to dense_ffn. A vector expression alone does not establish HVX
+before attaching to dense_ffn; compare against the existing Q8 activation pipeline
+separately and do not assume that host FP32 results predict DSP throughput. A vector expression alone does not establish HVX
 FP32 speed, concurrency, or VTCM/DMA behavior.
 
 Tile compatibility mapping credits MobiInfer's unpack_tile_row_4bit:

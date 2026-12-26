@@ -263,6 +263,34 @@ mod tests {
     }
 
     #[test]
+    fn qsa_long_context_above_2051_sparse_selection() {
+        let dim = 8usize;
+        let heads = 2usize;
+        let n = 2052usize;
+        let width = 2051usize;
+        let r = 4usize;
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut q = vec![vec![0.0f32; dim]; heads];
+        for h in 0..heads { for i in 0..dim { s = s.wrapping_mul(6364136223846793005).wrapping_add(1); q[h][i] = ((s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0; } }
+        let mut k = vec![0.0f32; n * dim];
+        for t in 0..n { for i in 0..dim { s = s.wrapping_mul(6364136223846793005).wrapping_add(1); k[t * dim + i] = ((s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0; } }
+        let kn = vec![1.0f32; dim];
+        let sel = qsa_select(&q, &k, n, r, width, dim, &kn, 1e-5, 10000.0, 4);
+        assert_eq!(sel.len(), width);
+        assert!(sel.windows(2).all(|w| w[0] < w[1]));
+        assert!(sel.iter().all(|&c| c < n));
+        // partial tail block (2048..2051) biased +1e9 must be selected
+        for t in 2048..2052 { assert!(sel.binary_search(&t).is_ok(), "tail cell {t} missing"); }
+        // exactly one cell excluded and it is outside the tail block
+        let excluded: Vec<usize> = (0..n).filter(|c| sel.binary_search(c).is_err()).collect();
+        assert_eq!(excluded.len(), 1);
+        assert!(excluded[0] < 2048);
+        // deterministic
+        let sel2 = qsa_select(&q, &k, n, r, width, dim, &kn, 1e-5, 10000.0, 4);
+        assert_eq!(sel, sel2);
+    }
+
+    #[test]
     fn rms_norm_scales_per_vector() {
         let mut x = vec![3.0f32, 4.0];
         rms_norm_w(&mut x, &[1.0, 1.0], 0.0);

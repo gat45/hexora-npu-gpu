@@ -5,20 +5,24 @@
 use crate::gguf::{Gguf, TensorInfo};
 use crate::mmap::MappedFile;
 use crate::quant::{dequantize, row_bytes, row_dot, type_spec};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 pub struct WeightStore {
     pub gguf: Gguf,
     pub map: MappedFile,
     /// Raw expert files (layer_000.bin ...) mapped on demand.
     experts: Vec<Option<MappedFile>>,
+    /// Dense NPU tensor handles keyed by tensor name (negative = disabled).
+    npu_handles: Mutex<HashMap<String, i32>>,
 }
 
 impl WeightStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let gguf = Gguf::open(path).map_err(|e| e.to_string())?;
         let map = MappedFile::open(path).map_err(|e| e.to_string())?;
-        Ok(Self { gguf, map, experts: Vec::new() })
+        Ok(Self { gguf, map, experts: Vec::new(), npu_handles: Mutex::new(HashMap::new()) })
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo, String> {
@@ -55,23 +59,75 @@ impl WeightStore {
         let cols = *t.dims.first().ok_or_else(|| format!("{name}: no dims"))? as usize;
         if x.len() != cols { return Err(format!("{name}: cols {cols} != input {}", x.len())); }
         let rows = (t.elements() as usize) / cols.max(1);
+        let ty = t.ty;
+        let row_len = crate::quant::row_bytes(ty, cols as u64)
+            .ok_or_else(|| format!("{name}: cols {cols} not aligned to block size"))? as usize;
+        let data = self.tensor_bytes(name)?;
+        if rows.saturating_mul(row_len) > data.len() {
+            return Err(format!("{name}: tensor data {} < {} rows x {} bytes", data.len(), rows, row_len));
+        }
+        let data = &data[..rows * row_len];
+        // Dense HTP path (HEXORA_NPU=1): tensor tiled once into host rpcmem and
+        // mapped zero-copy into the DSP, then dense matvec by handle.
+        if crate::npu::dense_requested()
+            && matches!(ty, crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K | crate::quant::GGML_TYPE_Q4_0)
+            && rows >= 32 && cols >= 32 && rows.saturating_mul(cols) >= 65_536
+        {
+            let cached = self.npu_handles.lock().ok().and_then(|m| m.get(name).copied());
+            let handle = match cached {
+                Some(h) => h,
+                None => {
+                    let h = match crate::npu::dense_register(ty, rows, cols, data) {
+                        Ok(h) => h,
+                        Err(e) => { eprintln!("HEXORA_NPU dense register {name}: {e}"); -1 }
+                    };
+                    if let Ok(mut m) = self.npu_handles.lock() { m.insert(name.to_string(), h); }
+                    h
+                }
+            };
+            if handle >= 0 {
+                match crate::npu::dense_matvec(handle, x, rows, cols) {
+                    Ok(y) => {
+                        if std::env::var("HEXORA_NPU_DENSE_CHECK").map(|v| v == "1").unwrap_or(false) {
+                            let mut yc = vec![0.0f32; rows];
+                            for r in 0..rows {
+                                let rb = &data[r * row_len..(r + 1) * row_len];
+                                yc[r] = row_dot(ty, rb, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
+                            }
+                            let (mut num, mut den, mut mx) = (0.0f64, 0.0f64, 0.0f64);
+                            for r in 0..rows {
+                                let d = (y[r] - yc[r]) as f64;
+                                num += d * d; den += (yc[r] as f64) * (yc[r] as f64);
+                                mx = mx.max(d.abs());
+                            }
+                            let rel = (num / den.max(1e-30)).sqrt();
+                            eprintln!("HEXORA_NPU_DENSE_CHECK {name} ty={} rows={rows} cols={cols} rel={rel:.3e} max={mx:.3e}", crate::quant::type_name(ty));
+                        }
+                        return Ok(y);
+                    }
+                    Err(e) => {
+                        crate::npu::note_fallback();
+                        eprintln!("HEXORA_NPU dense matvec {name}: {e} -> CPU");
+                    }
+                }
+            }
+        }
         let mut y = vec![0.0f32; rows];
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
         // Spawn only for workloads large enough to amortize thread startup.
         let work = rows.saturating_mul(cols);
         if threads > 1 && work >= 262_144 && rows >= threads {
             let per = rows.div_ceil(threads);
-            let per = rows.div_ceil(threads);
             let mut err: Option<String> = None;
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (ci, chunk) in y.chunks_mut(per).enumerate() {
                     let start = ci * per;
-                    let ty = t.ty;
                     handles.push(scope.spawn(move || -> Result<(), String> {
                         for (i, slot) in chunk.iter_mut().enumerate() {
                             let r = start + i;
-                            *slot = row_dot(ty, self.row_bytes(name, r)?, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
+                            let rb = &data[r * row_len..(r + 1) * row_len];
+                            *slot = row_dot(ty, rb, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
                         }
                         Ok(())
                     }));
@@ -89,8 +145,8 @@ impl WeightStore {
             return Ok(y);
         }
         for r in 0..rows {
-            let row = self.row_bytes(name, r)?;
-            y[r] = row_dot(t.ty, row, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
+            let rb = &data[r * row_len..(r + 1) * row_len];
+            y[r] = row_dot(ty, rb, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
         }
         Ok(y)
     }

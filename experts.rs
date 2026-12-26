@@ -6,7 +6,7 @@
 
 use crate::mmap::MappedFile;
 use crate::quant::{f16_to_f32, row_dot, GGML_TYPE_Q4_0};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const Q4_0_BLOCK: usize = 32;
 pub const Q4_0_BLOCK_BYTES: usize = 18;
@@ -14,6 +14,7 @@ pub const HTP_TILE_BYTES: usize = 576;
 pub const HTP_TILE_ROWS: usize = 32;
 
 pub struct ExpertLayer {
+    path: PathBuf,
     map: MappedFile,
     n_expert: usize,
     n_embd: usize,
@@ -34,11 +35,17 @@ impl ExpertLayer {
         if map.len() < need {
             return Err(format!("expert layer {:?}: {} bytes < expected {}", path, map.len(), need));
         }
-        Ok(Self { map, n_expert, n_embd, expert_ff, bytes_per_tensor, expert_stride })
+        Ok(Self { path: path.to_path_buf(), map, n_expert, n_embd, expert_ff, bytes_per_tensor, expert_stride })
     }
 
     pub fn len(&self) -> usize { self.map.len() }
+    pub fn path_str(&self) -> String { self.path.to_string_lossy().into_owned() }
     pub fn expert_stride(&self) -> usize { self.expert_stride }
+    /// Contiguous bytes of one expert (gate+up+down tiles) for the NPU backend.
+    pub fn expert_bytes(&self, expert: usize) -> Option<&[u8]> {
+        if expert >= self.n_expert { return None; }
+        self.map.slice((expert * self.expert_stride) as u64, self.expert_stride)
+    }
 
     /// Decode one Q4_0 block (32 weights) for output row `row`, k-block `kt`
     /// from a tiled matrix [ne0 cols, ne1 rows].
