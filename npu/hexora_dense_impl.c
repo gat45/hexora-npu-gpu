@@ -629,7 +629,7 @@ static void hex_queue_worker(void* arg) {
         __builtin_memset(&buf, 0, sizeof(buf));
         uint8_t msg[32];
         __builtin_memset(msg, 0, sizeof(msg));
-        rc = dspqueue_read(q, &flags, 1, &nbufs, &buf, sizeof(msg), &mlen, msg, 1000);
+        rc = dspqueue_read_noblock(q, &flags, 1, &nbufs, &buf, sizeof(msg), &mlen, msg);
         if (rc == 0) {
             ++g_hxq_msgs;
             uint8_t rsp[192];

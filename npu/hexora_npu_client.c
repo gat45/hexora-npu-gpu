@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <hexora_npu.h>
 #include <remote.h>
 #include <rpcmem.h>
@@ -29,7 +30,14 @@ static uint32_t g_dqsize = 0;
 static int g_dqfd = -1;
 static uint64_t g_dqseq = 0;
 static uint64_t g_dq_calls = 0, g_dq_ok = 0, g_dq_fail = 0;
+static uint64_t g_dq_ns[4] = {0,0,0,0};
+static uint64_t g_dq_nops[4] = {0,0,0,0};
 static int g_dq_state = 0; // 0=off, 1=ready, -1=failed
+static uint64_t dq_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 static int dspqueue_enabled(void) {
     const char* v = getenv("HEXORA_DSPQUEUE");
     return v && *v && strcmp(v, "0") != 0;
@@ -103,9 +111,12 @@ fail:
 
 static void dq_shutdown(void) {
     if (dspqueue_enabled() && g_dq_calls) {
-        fprintf(stderr, "HEXORA_DSPQUEUE calls=%llu ok=%llu failed=%llu\n",
+        fprintf(stderr, "HEXORA_DSPQUEUE calls=%llu ok=%llu failed=%llu batch=%llu/%llums matvec=%llu/%llums grp=%llu/%llums\n",
             (unsigned long long)g_dq_calls, (unsigned long long)g_dq_ok,
-            (unsigned long long)(g_dq_calls - g_dq_ok));
+            (unsigned long long)(g_dq_calls - g_dq_ok),
+            (unsigned long long)g_dq_nops[1], (unsigned long long)(g_dq_ns[1]/1000000ull),
+            (unsigned long long)g_dq_nops[3], (unsigned long long)(g_dq_ns[3]/1000000ull),
+            (unsigned long long)g_dq_nops[2], (unsigned long long)(g_dq_ns[2]/1000000ull));
     }
     if (g_dq_state == 1) {
         (void)hexora_npu_queue_stop(g_h);
@@ -125,6 +136,7 @@ static void dq_shutdown(void) {
 static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                    uint32_t payload_size, uint8_t* rsp_out) {
     ++g_dq_calls;
+    uint64_t t0 = dq_now_ns();
     if (dq_init() != 0 || payload_size > g_dqsize) return -1;
     uint8_t msg[32];
     memset(msg, 0, sizeof(msg));
@@ -158,10 +170,12 @@ static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (rseq != seq || status != 1) return -3;
             if (rsp_out) memcpy(rsp_out, rmsg, mlen < 192 ? mlen : 192);
             ++g_dq_ok;
+            if (op < 4) { g_dq_ns[op] += dq_now_ns() - t0; g_dq_nops[op]++; }
             return 0;
         }
         if (rc != 0x204) return -4;
-        if ((polls & 255u) == 0) usleep(50);
+        // Tight poll like the observed host loop; no sleep on the hot path.
+        if ((polls & 4095u) == 0) __asm__ volatile("yield" ::: "memory");
     }
     return -5;
 }
