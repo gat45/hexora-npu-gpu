@@ -222,9 +222,9 @@ static void dense_flush_range(void* p, size_t n);
 // via dense_map(fd), and runs dense_matvec by slot id.
 // ---------------------------------------------------------------------------
 
-// Unified DSP mapping budget: 576 slots for dense tensors (0..575) and
+// Unified DSP mapping budget: 768 slots for dense tensors (0..767) and
 // 511 expert slots + 1 compact staging (512..1023) on the DSP side.
-#define HEX_DENSE_MAX 576
+#define HEX_DENSE_MAX 768
 
 typedef struct {
     void* base;
@@ -789,6 +789,7 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif
+
 
 
 

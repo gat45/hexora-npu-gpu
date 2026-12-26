@@ -32,9 +32,23 @@ pub fn moe_block(
     let e = xn.len();
     if e == 0 { return Err("empty hidden".into()); }
     let p = format!("blk.{layer}");
-    // 1. router logits
+    // 1. router logits + shared expert gate/up in one batched request: all
+    // three tensors read the same hidden vector and none depends on routing.
     let ti = std::time::Instant::now();
-    let logits = ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?;
+    let (logits, gate, up) = if crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+        let names = [
+            format!("{p}.ffn_gate_inp.weight"),
+            format!("{p}.ffn_gate_shexp.weight"),
+            format!("{p}.ffn_up_shexp.weight"),
+        ];
+        if let Some([lg, gt, upv]) = ws.try_batch(&names, xn) {
+            (lg, Some(gt), Some(upv))
+        } else {
+            (ws.matvec(&names[0], xn)?, None, None)
+        }
+    } else {
+        (ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?, None, None)
+    };
     crate::prof::add(&crate::prof::MOE_ROUTER, ti);
     let ti = std::time::Instant::now();
     if logits.len() != n_expert { return Err(format!("router produced {} logits, expected {n_expert}", logits.len())); }
@@ -97,10 +111,14 @@ pub fn moe_block(
     let mut dot = 0.0f64;
     for i in 0..e { dot += sh_gate_w[i] as f64 * xn[i] as f64; }
     let shared_gate = sigmoid(dot as f32);
-    let [gate, up] = ws.projections([
-        format!("{p}.ffn_gate_shexp.weight"),
-        format!("{p}.ffn_up_shexp.weight"),
-    ],xn)?;
+    let [gate, up] = if let (Some(g), Some(u)) = (gate, up) {
+        [g, u]
+    } else {
+        ws.projections([
+            format!("{p}.ffn_gate_shexp.weight"),
+            format!("{p}.ffn_up_shexp.weight"),
+        ],xn)?
+    };
     // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
     let shared_ff = gate.len();
     if shared_ff == 0 || up.len() != shared_ff {

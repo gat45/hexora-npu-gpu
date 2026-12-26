@@ -57,7 +57,7 @@ impl WeightStore {
             || name.ends_with(".attn_output.weight")
     }
 
-    fn try_batch<const N:usize>(&self,names:&[String;N],x:&[f32])->Option<[Vec<f32>;N]> {
+    pub(crate) fn try_batch<const N:usize>(&self,names:&[String;N],x:&[f32])->Option<[Vec<f32>;N]> {
         let mut sizes=[0usize;N];
         let mut handles=[0i32;N];
         let cols=x.len();
@@ -65,7 +65,7 @@ impl WeightStore {
         for (i,name) in names.iter().enumerate() {
             let t=self.tensor_info(name).ok()?;
             if t.dims.len()!=2 || t.dims[0]!=cols as u64 || Self::protected(name,cols) ||
-                !matches!(t.ty,crate::quant::GGML_TYPE_Q4_0|crate::quant::GGML_TYPE_Q4_K|crate::quant::GGML_TYPE_Q6_K) {return None;}
+                !matches!(t.ty,crate::quant::GGML_TYPE_Q4_0|crate::quant::GGML_TYPE_Q4_K|crate::quant::GGML_TYPE_Q6_K|crate::quant::GGML_TYPE_F32) {return None;}
             let rows=usize::try_from(t.dims[1]).ok()?;
             if rows==0 {return None;}
             let bytes=usize::try_from(row_bytes(t.ty,cols as u64)?).ok()?.checked_mul(rows)?;

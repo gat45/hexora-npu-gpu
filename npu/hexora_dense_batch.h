@@ -81,9 +81,10 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_batch)(remote_handle64 h,const uint32* pl
     for (int j=0;j<words;j+=3) {
         uint32 s=plan[j],r=plan[j+1],k=plan[j+2];
         uint64_t bytes;
-        if (s>=HEXORA_NDENSE_MAP || !g_dense_va[s] || k>2 || r>left ||
-            !hx_tile_bytes(r,cols,k==2?1152:640,1,&bytes) ||
-            bytes>g_dense_sz[s] || bytes>UINT32_MAX) return AEE_EBADPARM;
+        if (s>=HEXORA_NDENSE_MAP || !g_dense_va[s] || k>3 || r>left) return AEE_EBADPARM;
+        if (k==3) bytes=(uint64_t)r*(uint64_t)cols*4u;
+        else if (!hx_tile_bytes(r,cols,k==2?1152:640,1,&bytes)) return AEE_EBADPARM;
+        if (bytes>g_dense_sz[s] || bytes>UINT32_MAX) return AEE_EBADPARM;
         left-=r;
     }
     if (left) return AEE_EBADPARM;
@@ -95,7 +96,13 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_batch)(remote_handle64 h,const uint32* pl
     for (int j=0;j<words && ok;j+=3) {
         const uint8_t* w=g_dense_va[plan[j]];
         uint32 r=plan[j+1],k=plan[j+2];
-        ok=dma?hx_stream(&t,w,q,results,r,cols,k):hx_project(w,q,results,r,cols,k);
+        if (k==3) {
+            if ((r&31u)==0u) dense_matvec_f32_hvx((const float*)w,x,results,r,cols);
+            else dense_matvec_f32_seq((const float*)w,x,results,r,cols);
+            ok=1;
+        } else {
+            ok=dma?hx_stream(&t,w,q,results,r,cols,k):hx_project(w,q,results,r,cols,k);
+        }
         results+=r;
     }
     if (dma) hx_close(&t);

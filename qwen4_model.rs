@@ -118,14 +118,12 @@ impl Qwen4Model {
         }
         crate::prof::add(&crate::prof::HC_NORM, tn);
         let inv_hc = 1.0f32 / hc as f32;
-        let ti = std::time::Instant::now();
-        let inj = match inject_name {
-            Some(name) => self.ws.matvec(name, &xn)?,
-            None => vec![0.0f32; hc],
-        };
-        crate::prof::add(&crate::prof::HC_INJ, ti);
-        if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
         if crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_HC_FUSE") && dm <= 2048 && hc <= 4 {
+            let inj = match inject_name {
+                Some(name) => self.ws.matvec(name, &xn)?,
+                None => vec![0.0f32; hc],
+            };
+            if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
             let down = format!("{prefix}_down.weight");
             let up = format!("{prefix}_up.weight");
             if let (Some(dh), Some(uh)) = (self.ws.dense_handle(&down), self.ws.dense_handle(&up)) {
@@ -135,8 +133,37 @@ impl Qwen4Model {
                 }
             }
         }
+        // Batch the two projections that both read xn: the down projection
+        // and the inject vector (one dspqueue request instead of a CPU matvec
+        // plus a DSP matvec). Falls back to separate calls when unsupported.
+        let mut down_pre: Option<Vec<f32>> = None;
+        let mut inj_pre: Option<Vec<f32>> = None;
+        if let Some(iname) = inject_name {
+            // Opt-in only: the small inject matvec is exact on CPU (rows<hc),
+            // while the DSP batch path quantizes x to Q8 like the other dense
+            // kernels, so enabling this changes logits slightly.
+            if crate::npu::flag("HEXORA_HC_BATCH") && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+                let names = [format!("{prefix}_down.weight"), iname.to_string()];
+                if let Some([dn, ij]) = self.ws.try_batch(&names, &xn) {
+                    if ij.len() == hc { inj_pre = Some(ij); down_pre = Some(dn); }
+                }
+            }
+        }
+        let ti = std::time::Instant::now();
+        let inj = match inj_pre {
+            Some(v) => v,
+            None => match inject_name {
+                Some(name) => self.ws.matvec(name, &xn)?,
+                None => vec![0.0f32; hc],
+            },
+        };
+        crate::prof::add(&crate::prof::HC_INJ, ti);
+        if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
         let td = std::time::Instant::now();
-        let mut lo = self.ws.matvec(&format!("{prefix}_down.weight"), &xn)?;
+        let mut lo = match down_pre {
+            Some(v) => v,
+            None => self.ws.matvec(&format!("{prefix}_down.weight"), &xn)?,
+        };
         crate::prof::add(&crate::prof::HC_DOWN, td);
         let ta = std::time::Instant::now();
         for v in lo.iter_mut() { let x = *v * inv_hc; *v = silu(x); }
@@ -174,7 +201,7 @@ impl Qwen4Model {
         if mib == 0 || layers == 0 || stride == 0 || count == 0 { return false; }
         let size = (stride + 8191) & !4095;
         let slots = ((mib as u64) << 20) / size as u64;
-        let cap = slots.min(511) as usize; // HEX_FEXP_POOL (511) + 1 staging slot
+        let cap = slots.min(3519) as usize; // HEX_FEXP_POOL
         if cap < count { return false; }
         if cap / count >= layers { return false; }
         let keep = if layers > 1 { (cap - count) / (layers - 1) } else { 0 };
