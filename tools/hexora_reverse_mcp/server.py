@@ -5,13 +5,15 @@ Stdio JSON-RPC 2.0 (MCP compatible). Exposes the reverse knowledge base:
 master maps, opcode dispatch v81, symbol index (Ghidra + Hexagon asm),
 targeted code search and evidence reading. Read-only.
 """
-import json, os, re, sys, glob
+import json, os, re, sys, glob, gzip, io, itertools
+from pathlib import Path
 
-ROOT = r"I:\hexora\moteur\reverse"
+ROOT = str(Path(os.environ.get("HEXORA_REVERSE_ROOT", Path(__file__).resolve().parents[2] / "reverse")).resolve())
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYMS = os.path.join(HERE, "symbols.json")
 GHIDRA = os.path.join(ROOT, "mobiinfer-0.5.12", "ghidra-decompiled")
-DISASM = os.path.join(ROOT, "disasm")
+DISASM = str(Path(ROOT) / "disasm" if (Path(ROOT) / "disasm").is_dir() else Path(ROOT) / "reverse" / "disasm")
+DOC_DIR = str(Path(ROOT) / "reverse" if (Path(ROOT) / "reverse").is_dir() else Path(ROOT))
 KEY_GHIDRA = ["libggml-hexagon.c", "libllama.c", "libmobiinfer.c",
               "libggml-htp-v81.c", "libggml-htp-img-v81.c"]
 KEY_ASM = [os.path.join(DISASM, "hexagon", "libggml-htp-v81.asm"),
@@ -19,6 +21,38 @@ KEY_ASM = [os.path.join(DISASM, "hexagon", "libggml-htp-v81.asm"),
            os.path.join(DISASM, "arm64", "libggml-hexagon.asm"),
            os.path.join(DISASM, "arm64", "libllama.asm"),
            os.path.join(DISASM, "arm64", "libmobiinfer.asm")]
+
+def bounded_path(base, name):
+    root = Path(ROOT).resolve()
+    p = (Path(base) / name).resolve()
+    if not p.is_relative_to(root):
+        return None
+    return p
+
+def candidates(base, name):
+    for suffix in ("", ".gz") if not name.endswith(".gz") else ("",):
+        p = bounded_path(base, name + suffix)
+        if p and p.is_file():
+            yield p
+
+def open_text(path):
+    # Gzip disassembly is commonly UTF-16 LE from Windows PowerShell.
+    b = gzip.open(path, "rb") if str(path).endswith(".gz") else open(path, "rb")
+    magic = b.peek(4) if hasattr(b, "peek") else b.read(4)
+    if not hasattr(b, "peek"):
+        b.seek(0)
+    enc = "utf-16" if magic[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return io.TextIOWrapper(b, encoding=enc, errors="replace")
+
+def snippet(path, line, span):
+    line = max(1, int(line))
+    span = min(2000, max(0, int(span)))
+    with open_text(path) as f:
+        return "\n".join(x.rstrip("\r\n") for x in itertools.islice(f, line-1, line-1+span))
+
+def source_files(name):
+    for base in (GHIDRA, ROOT, os.path.join(DISASM, "hexagon"), os.path.join(DISASM, "arm64")):
+        yield from candidates(base, name)
 
 OPCODES = {
     0:"op_binary",1:"op_binary",2:"op_binary",27:"op_binary(op_add_id)",
@@ -57,11 +91,11 @@ def build_symbols():
     # Ghidra: /* name @ addr */
     pat = re.compile(r"^/\*\s*([^\n@]+?)\s*@\s*([0-9a-fA-F]+)\s*\*/")
     for fn in KEY_GHIDRA:
-        p = os.path.join(GHIDRA, fn)
-        if not os.path.exists(p):
+        p = next(source_files(fn), None)
+        if p is None:
             continue
         cur = None
-        with open(p, encoding="utf-8", errors="ignore") as f:
+        with open_text(p) as f:
             for i, line in enumerate(f, 1):
                 m = pat.match(line)
                 if m:
@@ -73,11 +107,12 @@ def build_symbols():
                     if "line" not in e:
                         e["line"] = i + 1
     # Hexagon asm labels
-    for p in KEY_ASM:
-        if not os.path.exists(p):
+    for path in KEY_ASM:
+        p = next(candidates(os.path.dirname(path), os.path.basename(path)), None)
+        if p is None:
             continue
         base = os.path.basename(p)
-        with open(p, encoding="utf-8", errors="ignore") as f:
+        with open_text(p) as f:
             for i, line in enumerate(f, 1):
                 m = re.match(r"^([0-9a-f]+)\s+<([^>+]+)>:", line)
                 if not m:
@@ -86,10 +121,6 @@ def build_symbols():
                 e = out.setdefault(name, {"kind": "asm", "file": base, "addr": addr, "line": i})
                 if "asm" not in e:
                     e["asm"] = {"file": base, "line": i, "addr": addr}
-    try:
-        json.dump(out, open(SYMS, "w", encoding="utf-8"), ensure_ascii=False)
-    except Exception:
-        pass
     return out
 
 SYMBOLS = None
@@ -102,9 +133,12 @@ def ensure_syms():
 
 def docs_index():
     res = {}
-    for p in glob.glob(os.path.join(ROOT, "*.md")):
+    for p in glob.glob(os.path.join(DOC_DIR, "*.md")):
         try:
-            res[os.path.basename(p)] = open(p, encoding="utf-8", errors="ignore").read()
+            path = bounded_path(DOC_DIR, os.path.basename(p))
+            if path:
+                with open_text(path) as f:
+                    res[os.path.basename(p)] = f.read()
         except Exception:
             pass
     return res
@@ -113,10 +147,11 @@ def tool_reverse_map(args):
     doc = args.get("doc") or "MOBIINFER_0.5.12_MASTER_REVERSE.md"
     if not doc.endswith(".md") or "/" in doc or "\\" in doc or ".." in doc:
         return "invalid doc"
-    p = os.path.join(ROOT, doc)
-    if not os.path.exists(p):
+    p = bounded_path(DOC_DIR, doc)
+    if p is None or not p.is_file():
         return "not found: " + doc
-    txt = open(p, encoding="utf-8", errors="ignore").read()
+    with open_text(p) as f:
+        txt = f.read()
     lim = int(args.get("max_chars", 20000))
     return txt[:lim] + ("\n...[truncated]" if len(txt) > lim else "")
 
@@ -137,23 +172,12 @@ def tool_search_docs(args):
     return "\n---\n".join(hits) if hits else "no match"
 
 def snippet_ghidra(fname, line, span=60):
-    p = os.path.join(GHIDRA, fname)
-    try:
-        lines = open(p, encoding="utf-8", errors="ignore").read().splitlines()
-        return "\n".join(lines[max(0, line - 1):line - 1 + span])
-    except Exception as e:
-        return f"snippet error {e}"
+    p = next(source_files(fname), None)
+    return snippet(p, line, span) if p else "source missing: " + fname
 
 def snippet_asm(fname, line, span=60):
-    for base in (os.path.join(DISASM, "hexagon"), os.path.join(DISASM, "arm64")):
-        p = os.path.join(base, fname)
-        if os.path.exists(p):
-            try:
-                lines = open(p, encoding="utf-8", errors="ignore").read().splitlines()
-                return "\n".join(lines[max(0, line - 1):line - 1 + span])
-            except Exception as e:
-                return f"snippet error {e}"
-    return "asm file missing: " + fname
+    p = next(source_files(fname), None)
+    return snippet(p, line, span) if p else "asm file missing: " + fname
 
 def tool_find_symbol(args):
     name = str(args.get("name", "")).strip()
@@ -172,6 +196,10 @@ def tool_find_symbol(args):
             parts.append(f"ghidra {e['file']} line {e.get('line')}")
             if args.get("snippet", True):
                 parts.append(snippet_ghidra(e["file"], e.get("line", 1), int(args.get("span", 50))))
+        if e.get("kind") == "asm" and "asm" not in e and e.get("file"):
+            parts.append(f"asm {e['file']} line {e.get('line')}")
+            if args.get("snippet", True):
+                parts.append(snippet_asm(e["file"], e.get("line", 1), int(args.get("span", 50))))
         if "asm" in e:
             a = e["asm"]
             parts.append(f"asm {a['file']} line {a['line']}")
@@ -198,21 +226,26 @@ def tool_search_code(args):
     which = args.get("files") or []
     files = []
     if which:
-        for w in which:
-            for cand in (os.path.join(GHIDRA, w), os.path.join(DISASM, "hexagon", w), os.path.join(DISASM, "arm64", w)):
-                if os.path.exists(cand):
-                    files.append(cand); break
+        for name in which:
+            p = next(source_files(name), None)
+            if p is not None:
+                files.append(p)
     else:
-        for fn in KEY_GHIDRA:
-            files.append(os.path.join(GHIDRA, fn))
-        files.extend(KEY_ASM)
+        for name in KEY_GHIDRA:
+            p = next(source_files(name), None)
+            if p is not None:
+                files.append(p)
+        for path in KEY_ASM:
+            p = next(candidates(os.path.dirname(path), os.path.basename(path)), None)
+            if p is not None:
+                files.append(p)
     out = []
     for p in files:
         if not os.path.exists(p):
             continue
         base = os.path.basename(p)
         try:
-            with open(p, encoding="utf-8", errors="ignore") as f:
+            with open_text(p) as f:
                 for i, line in enumerate(f, 1):
                     if rx.search(line):
                         out.append(f"{base}:{i}: {line.strip()[:220]}")
@@ -224,19 +257,14 @@ def tool_search_code(args):
 
 def tool_read_reverse(args):
     rel = str(args.get("path", ""))
-    norm = os.path.normpath(os.path.join(ROOT, rel))
-    if not norm.lower().startswith(os.path.normpath(ROOT).lower()):
+    norm = bounded_path(ROOT, rel)
+    if norm is None:
         return "path outside reverse/"
-    if not os.path.isfile(norm):
+    path = next(candidates(ROOT, rel), None)
+    if path is None:
         return "not found"
-    start = int(args.get("start_line", 1))
-    lim = int(args.get("max_lines", 200))
-    try:
-        with open(norm, encoding="utf-8", errors="ignore") as f:
-            lines = f.read().splitlines()
-        return "\n".join(lines[max(0, start - 1):max(0, start - 1) + lim])
-    except Exception as e:
-        return f"read error {e}"
+    return snippet(path, args.get("start_line", 1), args.get("max_lines", 200))
+
 
 TOOLS = [
     ("reverse_map", "Lire la carte complete du reverse MobiInfer (master par defaut).",
@@ -317,3 +345,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

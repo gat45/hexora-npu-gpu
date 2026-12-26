@@ -1,0 +1,36 @@
+name: q4-adaptive
+on:
+  pull_request:
+  push:
+    branches: ["main", "fix/main-build-reverse"]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --offline --all-targets
+      - run: cargo test --offline --no-default-features --lib
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off npu/q4_adaptive.c tests/q4_adaptive_bench.c -o /tmp/q4
+          /tmp/q4
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror tests/provenance_layout_test.c -o /tmp/hx-layout
+          /tmp/hx-layout
+          cc -O1 -fsanitize=undefined -std=c11 tests/provenance_layout_test.c -o /tmp/hx-layout-ubsan
+          /tmp/hx-layout-ubsan
+      - run: |
+          cc -O3 -std=c11 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off tests/q8_prepare_test.c -o /tmp/hx-q8
+          /tmp/hx-q8
+          cc -O1 -fsanitize=undefined -std=c11 -fno-fast-math tests/q8_prepare_test.c -o /tmp/hx-q8-ub
+          /tmp/hx-q8-ub
+      - run: python3 tests/fexp_host_mock.py
+      - run: python3 tests/bank_test.py
+      - run: cc -O2 -Wall -Wextra -Werror -fsanitize=undefined tests/group_host.c -lm -o /tmp/bank_test && /tmp/bank_test
+      - run: python3 tests/oracle_test.py
+      - run: |
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -I npu tests/dense_pipeline.c -o /tmp/pipe
+          /tmp/pipe
+          cc -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -I npu tests/q8_isolation.c -lm -o /tmp/iso
+          /tmp/iso
+      - run: cc -O3 -Wall -Wextra -Werror tests/compact_copy.c -o /tmp/hx-copy && /tmp/hx-copy
+      - run: python3 tests/reverse_mcp_test.py
