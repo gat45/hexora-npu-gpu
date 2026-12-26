@@ -129,6 +129,15 @@ fn main() {
         println!("QWEN4_ROUNDTRIP {}", tok.decode(&ids) == text);
         return;
     }
+    let pin_off = std::env::var("HEXORA_PIN_NONPRIME").map(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    }).unwrap_or(false);
+    if !pin_off {
+        match moteur::pin::pin_current_non_prime() {
+            Ok(cpus) => println!("QWEN4_PIN cpus={:?}", cpus),
+            Err(e) => eprintln!("QWEN4_PIN_SKIP {e}"),
+        }
+    }
     let t0 = Instant::now();
     let mut m = match Qwen4Model::new(model_path, experts_dir, ctx) {
         Ok(m) => m,

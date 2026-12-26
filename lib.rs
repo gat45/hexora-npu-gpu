@@ -12,6 +12,7 @@ pub mod graph;
 pub mod gguf;
 pub mod infer;
 pub mod lookahead;
+pub mod pin;
 pub mod pool;
 pub mod prof;
 pub mod mmap;

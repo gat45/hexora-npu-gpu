@@ -8,6 +8,8 @@
 // Dense buffers are host rpcmem mapped zero-copy into DSP VA (dense_map).
 
 #include <HAP_mem.h>
+#include <HAP_power.h>
+#include <HAP_farf.h>
 #include <qurt_memory.h>
 #include <qurt.h>
 #include <qurt_hvx.h>
@@ -20,8 +22,100 @@
 static uint8_t* g_dense_va[HEXORA_NDENSE_MAP];
 static uint64_t g_dense_sz[HEXORA_NDENSE_MAP];
 
+// ---- HTP power vote (own design, same profile shape as MobiInfer) ----
+// Grants the compute client the maximum HTP clocks (burst) so the DSP does
+// not downscale around our short dspqueue bursts.  The table is our own; the
+// default is profile 7 (DCVS off, core/bus corners MAX, sleep disabled while
+// active, HMX clock vote MAX).  Set at most once per client.
+static const uint32_t hx_power_profiles[8][11] = {
+    { 1,   1,   1,   1,   1,   1,   1,  304,  304,  304, 1 },
+    { 1,   2,   3,   3,   2,   3,   3,  384,  384,  384, 1 },
+    { 1,   3,   4,   4,   3,   4,   4,  480,  480,  480, 1 },
+    { 1,   4,   5,   5,   4,   5,   5,  512,  512,  512, 1 },
+    { 1,   5,   6,   6,   5,   6,   6,  576,  576,  576, 1 },
+    { 1,   6,   7,   7,   6,   7,   7,  688,  688,  688, 1 },
+    { 1,   5,   7,   7,   5,   7,   7,  688,  688,  688, 1 },
+    { 0, 255, 255, 255, 255, 255, 255, 65535, 65535, 65535, 0 },
+}; // columns: dcvs, bus[min,max,target], core[min,max,target], hmx[target,min,max], table pad
+static int g_hx_power_done = 0;
+static int g_hx_power_mode = 7;
+static int g_hx_power_rc = 0;
+static char g_hx_power_ctx;
+
+static void hx_power_init(void) {
+    if (__atomic_load_n(&g_hx_power_done, __ATOMIC_ACQUIRE)) return;
+    int mode = g_hx_power_mode;
+    if (mode < 0) {
+        __atomic_store_n(&g_hx_power_done, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (mode > 7) mode = 7;
+    const uint32_t* p = hx_power_profiles[mode];
+    HAP_power_request_t req;
+    int rc = 0;
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_apptype;
+    req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    rc = HAP_power_set(&g_hx_power_ctx, &req);
+    if (rc != 0) {
+        g_hx_power_rc = rc;
+        __atomic_store_n(&g_hx_power_done, 1, __ATOMIC_RELEASE);
+        FARF(ALWAYS, "hexora power: apptype rc=%d", rc);
+        return;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_enable = (boolean)p[0];
+    req.dcvs_v3.set_core_params = TRUE;
+    req.dcvs_v3.core_params.min_corner = (HAP_dcvs_voltage_corner_t)p[4];
+    req.dcvs_v3.core_params.max_corner = (HAP_dcvs_voltage_corner_t)p[5];
+    req.dcvs_v3.core_params.target_corner = (HAP_dcvs_voltage_corner_t)p[6];
+    req.dcvs_v3.set_bus_params = TRUE;
+    req.dcvs_v3.bus_params.min_corner = (HAP_dcvs_voltage_corner_t)p[1];
+    req.dcvs_v3.bus_params.max_corner = (HAP_dcvs_voltage_corner_t)p[2];
+    req.dcvs_v3.bus_params.target_corner = (HAP_dcvs_voltage_corner_t)p[3];
+    req.dcvs_v3.set_sleep_disable = TRUE;
+    req.dcvs_v3.sleep_disable = HAP_DCVS_LPM_LEVEL1;
+    rc = HAP_power_set(&g_hx_power_ctx, &req);
+    if (rc != 0) {
+        g_hx_power_rc = rc;
+        __atomic_store_n(&g_hx_power_done, 1, __ATOMIC_RELEASE);
+        FARF(ALWAYS, "hexora power: dcvs rc=%d", rc);
+        return;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_HVX;
+    req.hvx.power_up = TRUE;
+    rc = HAP_power_set(&g_hx_power_ctx, &req);
+    if (rc != 0) {
+        g_hx_power_rc = rc;
+        __atomic_store_n(&g_hx_power_done, 1, __ATOMIC_RELEASE);
+        FARF(ALWAYS, "hexora power: hvx rc=%d", rc);
+        return;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_HMX_v2;
+    req.hmx_v2.set_power = TRUE;
+    req.hmx_v2.power_up = TRUE;
+    req.hmx_v2.set_clock = TRUE;
+    req.hmx_v2.pick_default = FALSE;
+    req.hmx_v2.target_corner = (HAP_dcvs_exp_voltage_corner_t)p[7];
+    req.hmx_v2.min_corner = (HAP_dcvs_exp_voltage_corner_t)p[8];
+    req.hmx_v2.max_corner = (HAP_dcvs_exp_voltage_corner_t)p[9];
+    rc = HAP_power_set(&g_hx_power_ctx, &req);
+    g_hx_power_rc = rc;
+    __atomic_store_n(&g_hx_power_done, 1, __ATOMIC_RELEASE);
+    FARF(ALWAYS, "hexora power: mode=%d hmx rc=%d", mode, rc);
+}
+
 AEEResult __QAIC_IMPL(hexora_npu_dense_map)(remote_handle64 h, int32 fd, uint64 size, uint32* slot) {
     (void)h;
+    hx_power_init();
     if (!slot || size == 0 || fd < 0) return AEE_EBADPARM;
     int idx = -1;
     for (int i = 0; i < HEXORA_DENSE_SLOTS; ++i) {
@@ -52,6 +146,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_map)(remote_handle64 h, int32 fd, uint64 
 
 AEEResult __QAIC_IMPL(hexora_npu_dense_map_nc)(remote_handle64 h, int32 fd, uint64 size, uint32* slot) {
     (void)h;
+    hx_power_init();
     if (!slot || size == 0 || fd < 0) return AEE_EBADPARM;
     int idx = -1;
     for (int i = HEXORA_DENSE_SLOTS; i < HEXORA_NDENSE_MAP; ++i) { if (!g_dense_va[i]) { idx = i; break; } }
@@ -302,8 +397,9 @@ static volatile int g_wpool_done = 0;
 static volatile unsigned g_wpool_n = 1;
 static void (*g_wpool_fn)(void*, unsigned, unsigned) = 0;
 static void* g_wpool_arg = 0;
-static qurt_thread_t g_wpool_tid[3];
-static void* g_wpool_stack[3];
+#define HX_POOL_WORKERS 7
+static qurt_thread_t g_wpool_tid[HX_POOL_WORKERS];
+static void* g_wpool_stack[HX_POOL_WORKERS];
 static int g_wpool_total = 2; // main + worker 1 (lazy init changes this)
 static int g_wpool_ready = 0;
 
@@ -326,7 +422,7 @@ static void hex_pool_init(void) {
     if (g_wpool_ready) return;
     g_wpool_ready = 1;
     g_wpool_total = 1;
-    int nw = 3;
+    int nw = HX_POOL_WORKERS;
     for (int i = 0; i < nw; ++i) {
         g_wpool_stack[i] = malloc(48 * 1024);
         if (!g_wpool_stack[i]) break;
@@ -420,7 +516,7 @@ static int run_prepared(const uint8_t* W, const uint8_t* W2, const Q8XBlock* qb,
     p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct;
     p.offset = offset; p.has_bias = has_bias;
     void (*job)(void*, unsigned, unsigned) = kind == 0 ? q4_job : kind == 1 ? q6_job : e576_job;
-    if (nct >= 2 && (uint64_t)rows * cols >= 262144u) hex_pool_run(job, &p, 4u);
+    if (nct >= 2 && (uint64_t)rows * cols >= 262144u) hex_pool_run(job, &p, 8u);
     else job(&p, 0, 1);
     return !__atomic_load_n(&p.failed, __ATOMIC_RELAXED);
 }
@@ -498,7 +594,7 @@ static int dense_matvec_f32_any(const float* W, const float* x, float* y, uint32
     if ((rows & 31u) == 0u) {
         if ((uint64_t)rows * cols >= 262144u) {
             F32Par p = {W, x, y, rows, cols};
-            hex_pool_run(f32_job, &p, 4u);
+            hex_pool_run(f32_job, &p, 8u);
         } else {
             dense_matvec_f32_range(W, x, y, rows, cols, 0u, rows);
         }
@@ -637,7 +733,7 @@ static void hx_hc_combine_job(void* a, unsigned tid, unsigned n) {
 static void hx_hc_combine_exact(const float* __restrict xn, const float* __restrict g,
                                 float* __restrict mix, uint32_t dm, uint32_t hc, float inv) {
     HxHcPar p = { xn, g, mix, dm, hc, inv };
-    if (dm >= 256u) hex_pool_run(hx_hc_combine_job, &p, 4u);
+    if (dm >= 256u) hex_pool_run(hx_hc_combine_job, &p, 8u);
     else hx_hc_combine_job(&p, 0u, 1u);
 }
 #pragma clang fp contract(on)
@@ -870,7 +966,7 @@ static int hx_ssm_run_core(HxSsmLayer* L, const float* mixed, const float* z,
     uint32_t keep = dc - 1u;
     {
         HxSsmConvPar cp = { cc, dc, keep, mixed, conv_out, L->conv_w, L->conv_st };
-        if (cc >= 1024u) hex_pool_run(hx_ssm_conv_job, &cp, 4u);
+        if (cc >= 1024u) hex_pool_run(hx_ssm_conv_job, &cp, 8u);
         else hx_ssm_conv_job(&cp, 0u, 1u);
     }
     if (keep > 0u) {
@@ -879,13 +975,13 @@ static int hx_ssm_run_core(HxSsmLayer* L, const float* mixed, const float* z,
     }
     {
         HxSsmL2Par lp = { nkh, kd, ds, eps, conv_out };
-        if (nkh >= 4u) hex_pool_run(hx_ssm_l2_job, &lp, 4u);
+        if (nkh >= 4u) hex_pool_run(hx_ssm_l2_job, &lp, 8u);
         else hx_ssm_l2_job(&lp, 0u, 1u);
     }
     float q_scale = 1.0f / sqrtf((float)ds);
     {
         HxSsmDeltaPar dp = { ds, nkh, nv, kd, conv_out, att, alpha_in, beta_in, L->norm_w, z, q_scale, eps, L->ssm_st };
-        if (nv >= 4u) hex_pool_run(hx_ssm_delta_job, &dp, 4u);
+        if (nv >= 4u) hex_pool_run(hx_ssm_delta_job, &dp, 8u);
         else hx_ssm_delta_job(&dp, 0u, 1u);
     }
     AEEResult r = hexora_npu_dense_matvec(0, slot, att, (int)inner, y, (int)embd, embd, inner, dkind);
@@ -1548,6 +1644,7 @@ static void hex_queue_worker(void* arg) {
 
 AEEResult __QAIC_IMPL(hexora_npu_queue_start)(remote_handle64 h, uint64 queue_id) {
     (void)h;
+    hx_power_init();
     if (g_hxq_run) return AEE_EBADSTATE;
     if (!g_hxq_stack) g_hxq_stack = malloc(48 * 1024);
     if (!g_hxq_stack) return AEE_ENOMEMORY;
