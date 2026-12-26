@@ -46,6 +46,17 @@ fn sample(logits: &[f32], temperature: f32, top_p: f32, seed: u64) -> u32 {
     idx[cutoff - 1] as u32
 }
 
+fn report_npu(require: bool) {
+    let (calls, fails, fallbacks) = moteur::npu::stats();
+    let (regs, dense, dense_fails) = moteur::npu::dense_stats();
+    println!("QWEN4_NPU calls={calls} fails={fails} fallbacks={fallbacks} dense_regs={regs} dense_calls={dense} dense_fails={dense_fails}");
+    if require && (calls == 0 || fails != 0 || fallbacks != 0 ||
+        (moteur::npu::dense_requested() && (dense == 0 || dense_fails != 0))) {
+        eprintln!("QWEN4_NPU_REQUIRED: unavailable, failed or CPU fallback; benchmark rejected");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -63,6 +74,7 @@ fn main() {
     let mut top_p: f32 = 0.95;
     let mut ctx: usize = 1024;
     let mut tokenizer_only = false;
+    let mut require_npu = false;
     let mut logits_dir: Option<std::path::PathBuf> = None;
     let mut i = 3;
     while i < args.len() {
@@ -72,6 +84,7 @@ fn main() {
             "--prompt" if i + 1 < args.len() => { prompt = Some(args[i + 1].clone()); i += 2; }
             "--ctx" if i + 1 < args.len() => { ctx = args[i+1].parse().expect("invalid --ctx"); i += 2; }
             "--logits-dir" if i + 1 < args.len() => { logits_dir = Some(args[i+1].clone().into()); i += 2; }
+            "--require-npu" => { require_npu = true; i += 1; }
             "--tokenizer-only" => { tokenizer_only = true; i += 1; }
             "--chat" => { chat = true; i += 1; }
             "--max-new" if i + 1 < args.len() => { max_new = args[i + 1].parse().unwrap_or(8); i += 2; }
@@ -145,6 +158,7 @@ fn main() {
             }
         }
         println!("QWEN4_GEN_OK tokens={} text={:?}", out_ids.len(), m.tokenizer.decode(&out_ids));
+        report_npu(require_npu);
         println!("QWEN4_RUN_DONE");
         return;
     }
@@ -167,5 +181,6 @@ fn main() {
             t.elapsed().as_millis(), logits.len(), finite, top.join(","));
         cur = idx[0] as u32;
     }
+    report_npu(require_npu);
     println!("QWEN4_RUN_DONE");
 }

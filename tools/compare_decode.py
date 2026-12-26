@@ -8,6 +8,7 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument("baseline",type=Path); p.add_argument("candidate",type=Path)
 p.add_argument("--min-tokens",type=int,default=64)
+p.add_argument("--require-npu",action="store_true")
 p.add_argument("--baseline-logits",type=Path); p.add_argument("--candidate-logits",type=Path)
 a=p.parse_args()
 def read(path):
@@ -19,6 +20,11 @@ def read(path):
     times=[float(v) for v in re.findall(r"^QWEN4_DECODE_STEP step=\d+ ms=([\d.]+)",s,re.M)]
     assert len(tokens)>=a.min_tokens and len(times)>=a.min_tokens-1, f"insufficient decode: {path}"
     assert len(logits)>=len(tokens) and all(f=="true" for _,_,f in logits), f"nonfinite/missing logits: {path}"
+    if a.require_npu:
+        stats=re.findall(r"^QWEN4_NPU calls=(\d+) fails=(\d+) fallbacks=(\d+) dense_regs=(\d+) dense_calls=(\d+) dense_fails=(\d+)$",s,re.M)
+        assert len(stats)==1, f"missing NPU stats: {path}"
+        calls,fails,fallbacks,regs,dense,dense_fails=map(int,stats[0])
+        assert calls>0 and fails==fallbacks==dense_fails==0, f"NPU failure/fallback: {path}"
     return ast.literal_eval(prompt[0]),tokens,logits,times
 old,new=read(a.baseline),read(a.candidate)
 for name,x,y in zip(("prompt IDs","generated IDs","logit hashes"),old,new):
