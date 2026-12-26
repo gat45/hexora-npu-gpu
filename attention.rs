@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static ATTN_INIT_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Reset DSP-side attention KV caches (called by Model::reset).
-pub fn attn_reset() {
+pub fn attn_reset() -> bool {
     ATTN_INIT_MASK.store(0, Ordering::Relaxed);
-    let _ = crate::npu::attn_reset();
+    if crate::npu::requested() { crate::npu::attn_reset() } else { true }
 }
 
 fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }

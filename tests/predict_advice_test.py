@@ -10,6 +10,10 @@ section = src[src.index('#define HEX_FEXP_POOL'):]
 prefix += r"""
 #define HX_GROUP_RPC 1
 typedef uint64_t uint64;
+#define HEX_DENSE_MAX 1
+typedef struct { int used, cols, rows, kind, dsp_slot; } DenseEnt;
+static DenseEnt g_dense[1];
+static uint64_t dq_now_ns(void){ return 1000; }
 static int rpc_count;
 static int hexora_npu_routed_group(int h,const uint32_t* slots,int n,const uint64_t* versions,
  int vn,const float* x,int e,float* y,int ny,int d,int f) {
@@ -38,7 +42,7 @@ int main(void){
  setenv("HEXORA_BANK_AHEAD","0",1);
  uint32_t ids[8]={0,1,2,3,4,5,6,7};
  for(int l=0;l<40;l++) assert(!hexora_client_group(files[l],l,40,ids,8,sizeof w,x,32,32,y));
- uint64_t issued0=hx_pred_issued, useful0=hx_pred_useful;
+ uint64_t req0=hx_pred_requested, sub0=hx_pred_submitted;
  for(int t=0;t<4;t++){
    for(int l=0;l<39;l++){
      uint32_t pred[8]; for(int r=0;r<8;r++) pred[r]=(uint32_t)(8+((t*4+r)%48));
@@ -47,17 +51,19 @@ int main(void){
      assert(!hexora_client_group(files[l],l,40,actual,8,sizeof w,x,32,32,y));
    }
  }
- assert(hx_pred_issued==issued0+4*39*8);
- assert(hx_pred_matched>0 && hx_pred_matched<=hx_pred_issued);
- assert(hx_pred_useful<=hx_pred_matched);
- assert(hx_pred_useful>=useful0);
+ assert(hx_pred_requested==req0+4*39*8);
+ assert(hx_pred_submitted>=sub0);
+ assert(hx_pred_failed==0);
+ assert(hx_pred_submitted+hx_pred_resident+hx_pred_failed==hx_pred_requested);
+ assert(hx_pred_matched>0 && hx_pred_ready<=hx_pred_submitted);
+ assert(hx_pred_matched+hx_pred_ready<=hx_pred_submitted);
  assert(hx_pred_advice_errors==0);
  assert(hexora_client_advise(files[0],40,40,ids,8,sizeof w)!=0);
  assert(hexora_client_advise(files[0],0,40,ids,9,sizeof w)!=0);
  assert(hexora_client_advise(files[0],0,40,ids,8,0)!=0);
  fexp_release_all();
  for(int l=0;l<40;l++) unlink(files[l]);
- puts("predict advice mock: issued, matched, useful, bounds, cleanup: PASS");
+ puts("predict advice mock: requested, submitted, resident, matched, ready, bounds, cleanup: PASS");
  return 0;
 }
 """

@@ -332,7 +332,10 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
     }
     let max_tokens = max_tokens.min(ctx - ids.len());
     let prior_stats = moteur::npu::snapshot();
-    model.reset();
+    if let Err(e) = model.reset() {
+        send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
+        return;
+    }
     let t0 = Instant::now();
     let mut logits = match model.forward_tokens(&ids) {
         Ok(v) => v,

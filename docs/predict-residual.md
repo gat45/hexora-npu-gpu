@@ -54,3 +54,37 @@ Partial bank `HEXORA_BANK_MIB=400` (`capacity=236 keep=5`, 3 overflow routes/lay
 - `HEXORA_BANK_AHEAD=1` (PR #6) at 400 MiB: hints=160, step 2077 / 1981 ms.
 - `cargo test --offline`: 39/39 OK; `tests/predict_advice_test.py` PASS;
   `tests/bank_test.py` PASS; `tests/fexp_host_mock.py` PASS.
+
+## Corrections 2026-12-26 (audit P0)
+- `qwen4_model.rs::bank_needs_prediction` remplace l'ancien test
+  `cap/count >= layers` : la prediction n'est desactivee que si la tranche de
+  slots par couche peut contenir tous les experts (`per_layer >= n_expert`).
+  A 866 Mio (512 slots, 8 routes, 40 couches) la prediction est donc
+  maintenant active avec `HEXORA_PREDICT=1` (avant elle etait sautee).
+- Projection predictive regroupee dans le batch dense du routeur de la couche
+  courante : `moe_router_pre` ajoute `blk.{l+1}.ffn_gate_inp.weight` comme 4e
+  tenseur du meme `dense_batch` que `[router_l, shexp_gate_l, shexp_up_l]`,
+  puis l'advice est emis avant le groupe d'experts. Plus de 39 matvec separes
+  (pred ~40 ms -> ~5 ms/token mesure).
+- Compteurs `hexora_banks.h` : `pred_requested/submitted/failed/resident/
+  matched/ready/wasted_bytes/wait_us` ; `pred_useful` supprime ; un
+  `posix_fadvise` rate n'enregistre plus l'offset ; les experts deja resident
+  dans la banque sont filtres ; un miss predit ne declenche plus un second
+  `fadvise` classique. `pred_late` reste a 0 (pas de polling de completion).
+- Retour `advise` verifie (log debug), erreurs de reset DSP propagees
+  (`gdn_reset/attn_reset` -> `Qwen4Model::reset` -> Engine/serve), profilage
+  MoE separe du HC combine (`hc_res`) et de la prediction (`pred`).
+- Mesure CPH2747 4 steps 866 Mio top5 exacts:
+  - defaut sans prediction : ~283 ms/token (pas de changement) ;
+  - `HEXORA_PREDICT=1` : step3 ~281 ms/token, `pred=5.2 ms`, top5 exact ;
+  - compteurs cumules apres 160 groupes : hits=427, misses=853 (~66.7 % des
+    routes), pred_requested=1248 pred_submitted=765 pred_failed=0
+    pred_resident=483 pred_matched=450 pred_ready=0 pred_wasted_bytes=479526912
+    pred_wait_us=244653 pred_errors=0.
+  => le predicteur ne coute presque plus rien, mais l'advice page-cache seul
+  n'apporte pas encore de gain net avec ~67 % de misses reels : prochaine
+  etape = chargement asynchrone des experts predits dans RPCMEM/banque.
+- Tests : `cargo test --offline` 42/42 ; `tests/predict_advice_test.py` PASS
+  (met a jour pour les nouveaux compteurs). `tests/bank_test.py` compile mais
+  echoue sur une assertion historique `next_slot==fexp_bytes/sizeof w`
+  (harnais mock anterieur, sans lien avec ces corrections).

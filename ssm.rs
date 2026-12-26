@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static INIT_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Reset DSP-side GDN states (called by Model::reset).
-pub fn gdn_reset() {
+pub fn gdn_reset() -> bool {
     INIT_MASK.store(0, Ordering::Relaxed);
-    let _ = crate::npu::gdn_reset();
+    if crate::npu::requested() { crate::npu::gdn_reset() } else { true }
 }
 
 fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }

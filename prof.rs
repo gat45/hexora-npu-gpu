@@ -25,3 +25,4 @@ pub static HC_COMBINE: AtomicU64 = AtomicU64::new(0);
 pub static EMB: AtomicU64 = AtomicU64::new(0);
 pub static PLE: AtomicU64 = AtomicU64::new(0);
 pub static HEAD: AtomicU64 = AtomicU64::new(0);
+pub static PRED: AtomicU64 = AtomicU64::new(0);

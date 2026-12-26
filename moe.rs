@@ -15,12 +15,65 @@ pub struct MoeResult {
     pub shared_gate: f32,
     /// Actual router logits (used only to update look-ahead residual state).
     pub router_logits: Vec<f32>,
+    /// Optional next-layer router logits computed in the same dense batch
+    /// (look-ahead prediction projection, same input `xn`).
+    pub next_router_logits: Option<Vec<f32>>,
 }
 
-/// Compute one qwen4exp MoE FFN block for one token hidden vector `xn`.
-/// `layer` selects `blk.{layer}.*` tensors in the trunk and the expert file of
-/// that layer; `expert_ff` is 512 for Qwen4-35B-A3B.
-pub fn moe_block(
+/// Router + shared gate/up projections for one layer.  When `next_router` is
+/// given, its logits are computed in the same dense batch (all read the same
+/// hidden vector), so look-ahead prediction costs no extra DSP roundtrip.
+pub struct MoePre {
+    pub logits: Vec<f32>,
+    pub gate: Option<Vec<f32>>,
+    pub up: Option<Vec<f32>>,
+    pub next_logits: Option<Vec<f32>>,
+}
+
+pub fn moe_router_pre(
+    ws: &WeightStore,
+    layer: usize,
+    xn: &[f32],
+    next_router: Option<&str>,
+) -> Result<MoePre, String> {
+    let e = xn.len();
+    if e == 0 { return Err("empty hidden".into()); }
+    let p = format!("blk.{layer}");
+    // 1. router logits + shared expert gate/up in one batched request: all
+    // three tensors read the same hidden vector and none depends on routing.
+    let ti = std::time::Instant::now();
+    let dense = crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH");
+    let (logits, gate, up, next_logits) = if dense {
+        let rname = format!("{p}.ffn_gate_inp.weight");
+        let gname = format!("{p}.ffn_gate_shexp.weight");
+        let uname = format!("{p}.ffn_up_shexp.weight");
+        if let Some(nn) = next_router {
+            let names = [rname.clone(), gname.clone(), uname.clone(), nn.to_string()];
+            if let Some([lg, gt, upv, nl]) = ws.try_batch(&names, xn) {
+                (lg, Some(gt), Some(upv), Some(nl))
+            } else if let Some([lg, gt, upv]) = ws.try_batch(&[rname.clone(), gname, uname], xn) {
+                (lg, Some(gt), Some(upv), None)
+            } else {
+                (ws.matvec(&rname, xn)?, None, None, None)
+            }
+        } else {
+            let names = [rname.clone(), gname, uname];
+            if let Some([lg, gt, upv]) = ws.try_batch(&names, xn) {
+                (lg, Some(gt), Some(upv), None)
+            } else {
+                (ws.matvec(&rname, xn)?, None, None, None)
+            }
+        }
+    } else {
+        (ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?, None, None, None)
+    };
+    crate::prof::add(&crate::prof::MOE_ROUTER, ti);
+    Ok(MoePre { logits, gate, up, next_logits })
+}
+
+/// Compute one qwen4exp MoE FFN block for one token hidden vector `xn` using
+/// projections already computed by `moe_router_pre`.
+pub fn moe_block_pre(
     ws: &WeightStore,
     experts: &ExpertLayer,
     layer: usize,
@@ -28,28 +81,14 @@ pub fn moe_block(
     n_expert: usize,
     n_used: usize,
     expert_ff: usize,
+    pre: MoePre,
 ) -> Result<MoeResult, String> {
     let e = xn.len();
     if e == 0 { return Err("empty hidden".into()); }
     let p = format!("blk.{layer}");
-    // 1. router logits + shared expert gate/up in one batched request: all
-    // three tensors read the same hidden vector and none depends on routing.
-    let ti = std::time::Instant::now();
-    let (logits, gate, up) = if crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
-        let names = [
-            format!("{p}.ffn_gate_inp.weight"),
-            format!("{p}.ffn_gate_shexp.weight"),
-            format!("{p}.ffn_up_shexp.weight"),
-        ];
-        if let Some([lg, gt, upv]) = ws.try_batch(&names, xn) {
-            (lg, Some(gt), Some(upv))
-        } else {
-            (ws.matvec(&names[0], xn)?, None, None)
-        }
-    } else {
-        (ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?, None, None)
-    };
-    crate::prof::add(&crate::prof::MOE_ROUTER, ti);
+    let logits = pre.logits;
+    let gate = pre.gate;
+    let up = pre.up;
     let ti = std::time::Instant::now();
     if logits.len() != n_expert { return Err(format!("router produced {} logits, expected {n_expert}", logits.len())); }
     let routes = moe_top_k(&logits, n_used);
@@ -151,7 +190,22 @@ pub fn moe_block(
     for i in 0..e { out[i] += shared_gate * sh[i]; }
     crate::prof::add(&crate::prof::MOE_SHARED, ti);
 
-    Ok(MoeResult { output: out, routes, shared_gate, router_logits: logits })
+    Ok(MoeResult { output: out, routes, shared_gate, router_logits: logits,
+        next_router_logits: pre.next_logits })
+}
+
+/// Compute one complete qwen4exp MoE FFN block (no look-ahead projection).
+pub fn moe_block(
+    ws: &WeightStore,
+    experts: &ExpertLayer,
+    layer: usize,
+    xn: &[f32],
+    n_expert: usize,
+    n_used: usize,
+    expert_ff: usize,
+) -> Result<MoeResult, String> {
+    let pre = moe_router_pre(ws, layer, xn, None)?;
+    moe_block_pre(ws, experts, layer, xn, n_expert, n_used, expert_ff, pre)
 }
 
 #[cfg(test)]

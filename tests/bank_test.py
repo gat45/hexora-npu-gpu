@@ -15,6 +15,10 @@ static int test_open(const char* path,int flags){
 #define open test_open
 #define HX_GROUP_RPC 1
 typedef uint64_t uint64;
+#define HEX_DENSE_MAX 1
+typedef struct { int used, cols, rows, kind, dsp_slot; } DenseEnt;
+static DenseEnt g_dense[1];
+static uint64_t dq_now_ns(void){ return 1000; }
 static int rpc_count;
 static int hexora_npu_routed_group(int h,const uint32_t* slots,int n,const uint64_t* versions,
  int vn,const float* x,int e,float* y,int ny,int d,int f) {
