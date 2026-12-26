@@ -105,6 +105,7 @@ impl Qwen4Model {
         let hc = self.cfg.hc_count;
         let d = hc * dm;
         if res.len() != d { return Err(format!("hc res {} != {d}", res.len())); }
+        let tn = std::time::Instant::now();
         let norm = self.ws.tensor_f32(&format!("{prefix}_norm.weight"))?;
         if norm.len() != d { return Err(format!("{prefix}_norm {} != {d}", norm.len())); }
         let mut xn = vec![0.0f32; d];
@@ -115,11 +116,14 @@ impl Qwen4Model {
             let inv = 1.0f32 / ((ss / dm as f64) as f32 + self.cfg.rms_eps).sqrt();
             for i in 0..dm { xn[off + i] = res[off + i] * inv * norm[off + i]; }
         }
+        crate::prof::add(&crate::prof::HC_NORM, tn);
         let inv_hc = 1.0f32 / hc as f32;
+        let ti = std::time::Instant::now();
         let inj = match inject_name {
             Some(name) => self.ws.matvec(name, &xn)?,
             None => vec![0.0f32; hc],
         };
+        crate::prof::add(&crate::prof::HC_INJ, ti);
         if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
         if crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_HC_FUSE") && dm <= 2048 && hc <= 4 {
             let down = format!("{prefix}_down.weight");
@@ -131,10 +135,17 @@ impl Qwen4Model {
                 }
             }
         }
+        let td = std::time::Instant::now();
         let mut lo = self.ws.matvec(&format!("{prefix}_down.weight"), &xn)?;
+        crate::prof::add(&crate::prof::HC_DOWN, td);
+        let ta = std::time::Instant::now();
         for v in lo.iter_mut() { let x = *v * inv_hc; *v = silu(x); }
+        crate::prof::add(&crate::prof::HC_ACT, ta);
+        let tu = std::time::Instant::now();
         let g = self.ws.matvec(&format!("{prefix}_up.weight"), &lo)?;
+        crate::prof::add(&crate::prof::HC_UP, tu);
         if g.len() != d { return Err(format!("{prefix}_up output {} != {d}", g.len())); }
+        let tmc = std::time::Instant::now();
         let mut mix = vec![0.0f32; dm];
         for c in 0..dm {
             let mut acc = 0.0f32;
@@ -143,6 +154,7 @@ impl Qwen4Model {
             }
             mix[c] = acc * inv_hc;
         }
+        crate::prof::add(&crate::prof::HC_COMB, tmc);
         Ok((mix, inj))
     }
 
@@ -197,6 +209,7 @@ impl Qwen4Model {
         let _t0 = std::time::Instant::now();
         let emb = self.token_embedding(token)?;
         t_emb += _t0.elapsed();
+        crate::prof::add(&crate::prof::EMB, _t0);
         self.tokens.push(token);
         let mut res = vec![0.0f32; d];
         for s in 0..hc { res[s * dm..(s + 1) * dm].copy_from_slice(&emb); }
@@ -212,6 +225,7 @@ impl Qwen4Model {
                 }
             }
             t_ple += _tp.elapsed();
+            crate::prof::add(&crate::prof::PLE, _tp);
             let _tc1 = std::time::Instant::now();
             let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), &res, Some(&format!("{p}.hc_attn_inject.weight")))?;
             t_hc1 += _tc1.elapsed();
@@ -272,7 +286,16 @@ impl Qwen4Model {
         let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
         let logits = self.ws.matvec("output.weight", &cur)?;
         t_head += _th.elapsed();
+        crate::prof::add(&crate::prof::HEAD, _th);
         if prof {
+            let t = |c: &std::sync::atomic::AtomicU64| crate::prof::take(c) as f64 / 1000.0;
+            eprintln!("HEXORA_P2 emb={:.1} ple={:.1} hc_norm={:.1} hc_inj={:.1} hc_down={:.1} hc_act={:.1} hc_up={:.1} hc_comb={:.1} ssm_proj={:.1} ssm_conv={:.1} ssm_delta={:.1} ssm_out={:.1} attn_proj={:.1} attn_core={:.1} attn_out={:.1} moe_router={:.1} moe_topk={:.1} moe_group={:.1} moe_shared={:.1} moe_rest={:.1} head={:.1}",
+                t(&crate::prof::EMB), t(&crate::prof::PLE), t(&crate::prof::HC_NORM), t(&crate::prof::HC_INJ),
+                t(&crate::prof::HC_DOWN), t(&crate::prof::HC_ACT), t(&crate::prof::HC_UP), t(&crate::prof::HC_COMB),
+                t(&crate::prof::SSM_PROJ), t(&crate::prof::SSM_CONV), t(&crate::prof::SSM_DELTA), t(&crate::prof::SSM_OUT),
+                t(&crate::prof::ATTN_PROJ), t(&crate::prof::ATTN_CORE), t(&crate::prof::ATTN_OUT),
+                t(&crate::prof::MOE_ROUTER), t(&crate::prof::MOE_TOPK), t(&crate::prof::MOE_GROUP),
+                t(&crate::prof::MOE_SHARED), t(&crate::prof::MOE_REST), t(&crate::prof::HEAD));
             eprintln!("HX_PHASE pos={pos} emb={} ple={} hc1={} core={} hc2={} moe={} head={}",t_emb.as_micros(),t_ple.as_micros(),t_hc1.as_micros(),t_core.as_micros(),t_hc2.as_micros(),t_moe.as_micros(),t_head.as_micros());
             eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
                 t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),

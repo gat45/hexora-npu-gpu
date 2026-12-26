@@ -94,12 +94,15 @@ pub fn ssm_step(
     if st.cc != cc || st.ds != ds || st.nv != nv { return Err("ssm state shape mismatch".into()); }
     let p = format!("blk.{layer}");
 
+    let _tj = std::time::Instant::now();
     let [mixed, z, beta_logits, alpha_logits] = ws.projections([
         format!("{p}.attn_qkv.weight"),
         format!("{p}.attn_gate.weight"),
         format!("{p}.ssm_beta.weight"),
         format!("{p}.ssm_alpha.weight"),
     ],xn)?;
+    crate::prof::add(&crate::prof::SSM_PROJ, _tj);
+    let _tc = std::time::Instant::now();
     if mixed.len() != cc || z.len() != inner {
         return Err(format!("ssm projections {} / {} != {cc} / {inner}", mixed.len(), z.len()));
     }
@@ -154,6 +157,8 @@ pub fn ssm_step(
         }
     }
 
+    crate::prof::add(&crate::prof::SSM_CONV, _tc);
+    let _td = std::time::Instant::now();
     // 2. delta-rule recurrence per value head (persistent pool, built once)
     let q_scale = 1.0f32 / (ds as f32).sqrt();
     let mut att = vec![0.0f32; inner];
@@ -191,8 +196,12 @@ pub fn ssm_step(
     });
     if err.load(std::sync::atomic::Ordering::Relaxed) { return Err("delta_rule_step buffer error".into()); }
 
+    crate::prof::add(&crate::prof::SSM_DELTA, _td);
+    let _to = std::time::Instant::now();
     // 4. output projection [inner -> embd]
-    ws.matvec(&format!("{p}.ssm_out.weight"), &att)
+    let out = ws.matvec(&format!("{p}.ssm_out.weight"), &att)?;
+    crate::prof::add(&crate::prof::SSM_OUT, _to);
+    Ok(out)
 }
 
 #[cfg(test)]

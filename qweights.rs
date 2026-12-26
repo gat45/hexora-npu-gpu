@@ -153,7 +153,7 @@ impl WeightStore {
     /// tensor dims [cols, rows] (GGML ne0=cols), y[r] = dot(row r, x).
     /// Large products are split over CPU threads (rows are independent).
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {
-        if !crate::npu::flag("HEXORA_PROF") {return self.project_one(name,x);}
+        if !crate::npu::flag("HEXORA_PROF") || !crate::npu::flag("HEXORA_PROF_MATRIX") {return self.project_one(name,x);}
         let start=std::time::Instant::now();
         let before=crate::npu::dense_stats();
         let result=self.project_one(name,x);

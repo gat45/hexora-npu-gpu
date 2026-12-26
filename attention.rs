@@ -142,12 +142,15 @@ pub fn attn_step(
     let p = format!("blk.{layer}");
     // 0. QSA indexer raw key (computed from the same block input as q/k/v)
     if st.idx_dim != cfg.indexer_key_length { return Err("indexer dim mismatch".into()); }
+    let _tj = std::time::Instant::now();
     let [idx_k_raw, qfull, kraw, vraw] = ws.projections([
         format!("{p}.indexer.k_proj.weight"),
         format!("{p}.attn_q.weight"),
         format!("{p}.attn_k.weight"),
         format!("{p}.attn_v.weight"),
     ],xn)?;
+    crate::prof::add(&crate::prof::ATTN_PROJ, _tj);
+    let _tc = std::time::Instant::now();
     if idx_k_raw.len() != st.idx_dim { return Err(format!("indexer k_proj out {} != {}", idx_k_raw.len(), st.idx_dim)); }
     st.idx_k[pos * st.idx_dim..(pos + 1) * st.idx_dim].copy_from_slice(&idx_k_raw);
     if qfull.len() != 2 * nh * hd { return Err(format!("attn_q out {} != {}", qfull.len(), 2 * nh * hd)); }
@@ -241,7 +244,11 @@ pub fn attn_step(
             for i in 0..vd.min(hd) { o[i] *= sigmoid(gates_s[h * hd + i]); }
         }
     });
-    ws.matvec(&format!("{p}.attn_output.weight"), &attn)
+    crate::prof::add(&crate::prof::ATTN_CORE, _tc);
+    let _to = std::time::Instant::now();
+    let out = ws.matvec(&format!("{p}.attn_output.weight"), &attn)?;
+    crate::prof::add(&crate::prof::ATTN_OUT, _to);
+    Ok(out)
 }
 
 #[cfg(test)]

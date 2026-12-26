@@ -33,20 +33,27 @@ pub fn moe_block(
     if e == 0 { return Err("empty hidden".into()); }
     let p = format!("blk.{layer}");
     // 1. router logits
+    let ti = std::time::Instant::now();
     let logits = ws.matvec(&format!("{p}.ffn_gate_inp.weight"), xn)?;
+    crate::prof::add(&crate::prof::MOE_ROUTER, ti);
+    let ti = std::time::Instant::now();
     if logits.len() != n_expert { return Err(format!("router produced {} logits, expected {n_expert}", logits.len())); }
     let routes = moe_top_k(&logits, n_used);
     crate::expert_trace::record(layer, &routes);
+    crate::prof::add(&crate::prof::MOE_TOPK, ti);
 
     // 2. routed experts (weighted sum)
     let mut out = vec![0.0f32; e];
     let npu_ready = crate::npu::available();
+    let ti = std::time::Instant::now();
     let grouped = if npu_ready && crate::npu::group_requested() {
         let ids:Vec<u32>=routes.iter().map(|r| r.0 as u32).collect();
         let layers=ws.gguf.str("general.architecture")
             .and_then(|a| ws.gguf.u64(&format!("{a}.block_count"))).unwrap_or(0);
         crate::npu::routed_group(&experts.path_str(),layer,layers as usize,&ids,experts.expert_stride(),xn,expert_ff)
     } else {None};
+    crate::prof::add(&crate::prof::MOE_GROUP, ti);
+    let ti = std::time::Instant::now();
     for (rank,&(ex, wt)) in routes.iter().enumerate() {
         let y = if let Some(batch)=&grouped {
             batch[rank*e..(rank+1)*e].to_vec()
@@ -82,6 +89,8 @@ pub fn moe_block(
         for i in 0..e { out[i] += wt * y[i]; }
     }
 
+    crate::prof::add(&crate::prof::MOE_REST, ti);
+    let ti = std::time::Instant::now();
     // 3. shared expert with sigmoid gate
     let sh_gate_w = ws.tensor_f32(&format!("{p}.ffn_gate_inp_shexp.weight"))?;
     if sh_gate_w.len() != e { return Err(format!("shexp gate vector {} != {e}", sh_gate_w.len())); }
@@ -102,6 +111,7 @@ pub fn moe_block(
     let sh = ws.matvec(&format!("{p}.ffn_down_shexp.weight"), &act)?;
     if sh.len() != e { return Err(format!("shared down {} != {e}", sh.len())); }
     for i in 0..e { out[i] += shared_gate * sh[i]; }
+    crate::prof::add(&crate::prof::MOE_SHARED, ti);
 
     Ok(MoeResult { output: out, routes, shared_gate, router_logits: logits })
 }
