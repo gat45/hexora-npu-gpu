@@ -446,6 +446,72 @@ static void hx_pf_schedule(int layer, int bytes) {
     pthread_mutex_unlock(&hx_bank_mu);
 }
 
+typedef struct {
+    int fd, count, bytes, rc, fallback;
+    int slots[HX_ROUTES];
+    uint64_t offsets[HX_ROUTES];
+    unsigned long long done;
+    const char* path;
+} HxMissReadJob;
+
+static void* hx_miss_reader(void* arg) {
+    HxMissReadJob* j = (HxMissReadJob*)arg;
+    int fd = j->fd;
+    int fallback = 0;
+    j->rc = 0;
+    for (int r = 0; r < j->count; r++) {
+        uint8_t* dst = (uint8_t*)g_fexp[j->slots[r]].base;
+        int have = 0;
+        while (have < j->bytes) {
+            ssize_t got = pread(fd, dst + have, (size_t)(j->bytes - have),
+                                (off_t)(j->offsets[r] + (uint64_t)have));
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0 && hx_direct && !fallback &&
+                (errno == EINVAL || errno == EFAULT || errno == EOPNOTSUPP)) {
+                // O_DIRECT vers rpcmem peut echouer : repli bufferise local au
+                // thread pour ne pas modifier le fd partage pendant la lecture.
+                int bfd = open(j->path, O_RDONLY);
+                if (bfd < 0) { j->rc = -1; return NULL; }
+                fd = bfd;
+                fallback = 1;
+                have = 0;
+                continue;
+            }
+            if (got <= 0) { j->rc = -1; break; }
+            have += (int)got;
+            j->done += (uint64_t)got;
+        }
+        if (j->rc) break;
+    }
+    if (fallback) { j->fallback = 1; close(fd); }
+    return NULL;
+}
+
+static int hx_dispatch_part(uint32_t* slots, uint64* versions, int count,
+                            const float* x, int embd, int ff, float* y) {
+#ifdef HX_DSPQUEUE
+    if (dspqueue_enabled()) {
+        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
+        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
+        if (xneed > need) need = xneed;
+        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+            memcpy(g_dqbuf, slots, (size_t)count * sizeof(uint32_t));
+            memcpy((uint8_t*)g_dqbuf + 64, versions, (size_t)count * sizeof(uint64_t));
+            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
+            uint8_t rsp[192];
+            if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u,
+                        (uint32_t)need, rsp) == 0) {
+                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF,
+                       (size_t)count * (size_t)embd * sizeof(float));
+                return 0;
+            }
+        }
+    }
+#endif
+    return (int)hexora_npu_routed_group(g_h, slots, count, versions, count,
+                                        x, embd, y, embd * count, embd, ff);
+}
+
 static int hx_group_call(const char* path,int layer,int layers,const uint32_t* ids,
                         int count,int bytes,const float* x,int embd,int ff,float* y,
                         int shared_handle,int shared_cols,int shared_rows,
@@ -628,6 +694,15 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
             }
         }
     }
+    const char* ov_env = getenv("HEXORA_MOE_OVERLAP");
+    int nh_pre = 0;
+    for (int r = 0; r < count; r++) if (pick[r] >= 0) nh_pre++;
+    int overlap = (shared_handle < 0 && nh_pre > 0 && nh_pre < count &&
+                   (!ov_env || !*ov_env || strcmp(ov_env,"0") != 0)) ? 1 : 0;
+    int nh = 0, nm = 0, overlap_finished = 0;
+    uint32_t hit_slots[HX_ROUTES], miss_slots[HX_ROUTES], miss_dsp[HX_ROUTES];
+    uint64 hit_vers[HX_ROUTES], miss_vers[HX_ROUTES];
+    int hit_pos[HX_ROUTES], miss_pos[HX_ROUTES];
     for (int r=0;r<count;r++) {
         int i=pick[r];
         if (i<0) {
@@ -665,6 +740,16 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                 e->valid = 0;
                 if (!hx_map_entry(e, bytes)) goto done;
             }
+            if (overlap) {
+                // Charge differee : on reserve le slot ici, le thread lecteur
+                // demodera les misses pendant que le DSP calcule les hits.
+                miss_slots[nm] = (uint32_t)i;
+                miss_pos[nm] = r;
+                nm++;
+                hx_t_map += dq_now_ns() - t0;
+                pick[r] = -2; // marqueur : slot reserve, pas encore lu
+                continue;
+            }
             uint8_t* dst = (uint8_t*)e->base;
             uint64_t t1 = dq_now_ns();
             off_t offset=(off_t)((uint64_t)ids[r]*bytes);
@@ -699,6 +784,90 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
         }
         g_fexp[i].stamp=++g_fexp_clock;
         slots[r]=g_fexp[i].dsp_handle; versions[r]=hx_version[i];
+        if (pick[r] >= 0) {
+            // collecte des hits pour le chemin recouvre
+            if (overlap) { hit_slots[nh]=slots[r]; hit_vers[nh]=versions[r]; hit_pos[nh]=r; nh++; }
+        }
+    }
+    if (overlap && nm > 0) {
+        HxMissReadJob job;
+        memset(&job, 0, sizeof(job));
+        job.fd = fd; job.count = nm; job.bytes = bytes; job.path = path;
+        for (int k = 0; k < nm; k++) {
+            int r = miss_pos[k];
+            job.slots[k] = (int)miss_slots[k];
+            job.offsets[k] = (uint64_t)ids[r] * (uint64_t)bytes;
+        }
+        pthread_t th;
+        uint64_t tio0 = dq_now_ns();
+        int th_ok = (pthread_create(&th, NULL, hx_miss_reader, &job) == 0);
+        float* tmp = (float*)malloc((size_t)count * (size_t)embd * sizeof(float));
+        int hit_rc = 0;
+        if (tmp && nh > 0) {
+            hit_rc = hx_dispatch_part(hit_slots, hit_vers, nh, x, embd, ff, tmp);
+            if (hit_rc == 0)
+                for (int k = 0; k < nh; k++)
+                    memcpy(y + (size_t)hit_pos[k] * embd, tmp + (size_t)k * embd,
+                           (size_t)embd * sizeof(float));
+        }
+        if (!th_ok) {
+            // Pas de thread : repli synchrone pour les misses.
+            for (int k = 0; k < nm; k++) {
+                int i = (int)miss_slots[k];
+                uint8_t* dst = (uint8_t*)g_fexp[i].base;
+                uint64_t off = job.offsets[k];
+                int have = 0;
+                while (have < bytes) {
+                    ssize_t got = pread(fd, dst + have, bytes - have, (off_t)(off + (uint64_t)have));
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) { hit_rc = -1; break; }
+                    have += (int)got;
+                }
+                if (hit_rc) break;
+                job.done += (uint64_t)bytes;
+            }
+        } else {
+            pthread_join(th, NULL);
+            if (job.rc) hit_rc = -1;
+            if (job.fallback) hx_direct = 0;
+        }
+        uint64_t tio1 = dq_now_ns();
+        hx_read_bytes += job.done;
+        hx_t_read += tio1 - tio0;
+        hx_n_miss += (uint32_t)nm;
+        if (hit_rc == 0) {
+            for (int k = 0; k < nm; k++) {
+                int r = miss_pos[k];
+                int i = (int)miss_slots[k];
+                FEnt* e = &g_fexp[i];
+                uint64_t tf0 = dq_now_ns();
+                dense_flush_range(e->base, (size_t)bytes);
+                hx_t_flush += dq_now_ns() - tf0;
+                e->identity = before;
+                e->off = (long long)job.offsets[k];
+                e->bytes = bytes;
+                hx_version[i] = ++hx_serial;
+                e->valid = 1;
+                g_fexp[i].stamp = ++g_fexp_clock;
+                slots[r] = e->dsp_handle;
+                versions[r] = hx_version[i];
+                miss_dsp[k] = e->dsp_handle;
+                miss_vers[k] = hx_version[i];
+                pick[r] = i;
+            }
+            if (tmp) {
+                int miss_rc = hx_dispatch_part(miss_dsp, miss_vers, nm,
+                                               x, embd, ff, tmp);
+                if (miss_rc == 0)
+                    for (int k = 0; k < nm; k++)
+                        memcpy(y + (size_t)miss_pos[k] * embd, tmp + (size_t)k * embd,
+                               (size_t)embd * sizeof(float));
+                if (miss_rc) hit_rc = miss_rc;
+            } else hit_rc = -1;
+        }
+        free(tmp);
+        if (hit_rc != 0) { rc = hit_rc; goto done; }
+        overlap_finished = 1;
     }
     if (hx_lfu) {
         hx_accesses += (uint32_t)count;
@@ -709,10 +878,11 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     }
     if (fstat(fd,&after) || !same_file(&before,&after)) goto done;
     hx_predict(layer,layers,bytes);
-    rc=-1;
+    rc = overlap_finished ? 0 : -1;
     hx_pf_pause=0;
     pthread_cond_broadcast(&hx_pf_cv);
     pthread_mutex_unlock(&hx_bank_mu); locked=0;
+    if (!overlap_finished) {
     int total=count, width=count;
     const char *frag=getenv("HEXORA_MOE_FRAGMENT");
     if (shared_handle<0 && frag && frag[0]>='1' && frag[0]<='8' && !frag[1] &&
@@ -777,6 +947,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     count=total;
     if (fexp_profile && width<total)
         fprintf(stderr,"HX_FRAGMENT layer=%d width=%d parts=%d rc=%d\n",layer,width,(total+width-1)/width,rc);
+    } // !overlap_finished
     pthread_mutex_lock(&hx_bank_mu); locked=1;
     if (rc == 0) {
         ++hx_groups;
