@@ -499,6 +499,37 @@ int hexora_client_hc_mix(int down_h, int up_h, const float* xn, int dm, int hc, 
     return 0;
 }
 
+int hexora_client_hc_mix_inj(int down_h, int up_h, int inj_h, const float* xn,
+                             int dm, int hc, float* mix, float* inj) {
+    if (down_h < 0 || down_h >= HEX_DENSE_MAX || up_h < 0 || up_h >= HEX_DENSE_MAX ||
+        inj_h < 0 || inj_h >= HEX_DENSE_MAX) return -1;
+    if (g_dense[down_h].used != 1 || g_dense[up_h].used != 1 || g_dense[inj_h].used != 1) return -1;
+    if (!xn || !mix || !inj || dm < 1 || dm > 2048 || hc < 1 || hc > 4) return -2;
+    DenseEnt* de = &g_dense[down_h]; DenseEnt* ue = &g_dense[up_h]; DenseEnt* ie = &g_dense[inj_h];
+    uint64_t d = (uint64_t)dm * (uint64_t)hc;
+    if ((uint64_t)de->cols != d || (uint64_t)ue->rows != d || ue->cols != de->rows ||
+        de->rows < 1 || de->rows > 512) return -3;
+    if ((uint64_t)ie->cols != d || ie->rows != hc || ie->kind != 4) return -3;
+    uint64_t y2off = ((uint64_t)HEX_DQ_YOFF + (uint64_t)dm * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t need = y2off + (uint64_t)hc * 4u;
+    if (need > HEX_DQ_BYTES || dq_init() != 0) return -4;
+    uint8_t hdr[128];
+    memset(hdr, 0, sizeof(hdr));
+    uint32_t w[11] = { (uint32_t)dm, (uint32_t)hc, de->dsp_slot, ue->dsp_slot,
+                       (uint32_t)de->rows, (uint32_t)de->kind, (uint32_t)ue->kind,
+                       ie->dsp_slot, (uint32_t)ie->rows, (uint32_t)ie->kind, (uint32_t)y2off };
+    memcpy(hdr, w, sizeof(w));
+    uint32_t magic = 0x48434d58u;
+    memcpy(hdr + 100, &magic, 4);
+    memcpy(g_dqbuf, hdr, sizeof(hdr));
+    memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, xn, (size_t)d * sizeof(float));
+    uint8_t rsp[192];
+    if (dq_call(4u, (uint32_t)dm, (uint32_t)hc, (uint32_t)de->rows, 0u, (uint32_t)need, rsp) != 0) return -5;
+    memcpy(mix, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)dm * sizeof(float));
+    memcpy(inj, (uint8_t*)g_dqbuf + y2off, (size_t)hc * sizeof(float));
+    return 0;
+}
+
 int hexora_client_gdn_init(int layer, int dc, int cc, int ds, int nv, int nkh, int inner,
                            const float* conv_w, const float* norm_w,
                            const float* dt_bias, const float* a) {

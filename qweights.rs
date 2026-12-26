@@ -17,13 +17,14 @@ pub struct WeightStore {
     /// Dense NPU handles keyed by tensor name, with the NPU session epoch
     /// so a close/reopen cycle cannot reuse stale DSP slots.
     npu_handles: Mutex<HashMap<String, (u64, i32)>>,
+    small_q4k: Mutex<HashMap<String, std::sync::Arc<crate::quant::Q4KPrepared>>>,
 }
 
 impl WeightStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let gguf = Gguf::open(path).map_err(|e| e.to_string())?;
         let map = MappedFile::open(path).map_err(|e| e.to_string())?;
-        Ok(Self { gguf, map, experts: Vec::new(), npu_handles: Mutex::new(HashMap::new()) })
+        Ok(Self { gguf, map, experts: Vec::new(), npu_handles: Mutex::new(HashMap::new()), small_q4k: Mutex::new(HashMap::new()) })
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo, String> {
@@ -175,6 +176,27 @@ impl WeightStore {
             return Err(format!("{name}: tensor data {} < {} rows x {} bytes", data.len(), rows, row_len));
         }
         let data = &data[..rows * row_len];
+        // Small Q4_K tensors (HC inject vectors etc.) stay on CPU but use a
+        // predecoded exact copy: same per-row f32 operations and order as
+        // row_dot, without re-extracting nibbles on every token.
+        if ty == crate::quant::GGML_TYPE_Q4_K && rows <= 8 && cols % 256 == 0 {
+            let prep = {
+                let mut cache = self.small_q4k.lock().map_err(|_| "small q4k lock poisoned")?;
+                match cache.get(name) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = std::sync::Arc::new(
+                            crate::quant::Q4KPrepared::from_rows(data, rows, cols)
+                                .ok_or_else(|| format!("{name}: Q4K prepare failed"))?);
+                        cache.insert(name.to_string(), p.clone());
+                        p
+                    }
+                }
+            };
+            let mut y = vec![0.0f32; rows];
+            prep.dot_rows(&x[..cols], &mut y);
+            return Ok(y);
+        }
         // Dense HTP path (HEXORA_NPU=1): tensor tiled once into host rpcmem and
         // mapped zero-copy into the DSP, then dense matvec by handle.
         let protect=crate::npu::dense_requested() && Self::protected(name,cols)

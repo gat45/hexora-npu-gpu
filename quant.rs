@@ -347,9 +347,130 @@ pub fn row_dot(ty: u32, bytes: &[u8], x: &[f32]) -> Result<f32, String> {
     }
 }
 
+/// Predecoded small Q4_K matrix (e.g. the 4-row hyper-connection inject
+/// tensors): nibbles as exact f32 integers in x order plus per-sub-block
+/// scale/min.  Dotting it reproduces row_dot's f32 grouping bit for bit while
+/// avoiding repeated bit extraction and per-block scale decoding.
+pub struct Q4KPrepared {
+    pub rows: usize,
+    pub cols: usize,
+    q: Vec<f32>,
+    sc: Vec<f32>,
+    mn: Vec<f32>,
+}
+
+impl Q4KPrepared {
+    pub fn from_rows(bytes: &[u8], rows: usize, cols: usize) -> Option<Self> {
+        if rows == 0 || cols % 256 != 0 { return None; }
+        let blocks = cols / 256;
+        let row_len = blocks * 144;
+        if bytes.len() < rows * row_len { return None; }
+        let mut q = vec![0.0f32; rows * cols];
+        let mut sc = vec![0.0f32; rows * blocks * 8];
+        let mut mn = vec![0.0f32; rows * blocks * 8];
+        for r in 0..rows {
+            let row = &bytes[r * row_len..(r + 1) * row_len];
+            for b in 0..blocks {
+                let base = b * 144;
+                let d = load_f16(row, base);
+                let dmin = load_f16(row, base + 2);
+                let scales = &row[base + 4..base + 16];
+                let qs = &row[base + 16..base + 144];
+                for j in 0..8usize {
+                    let (s, m) = if j < 4 {
+                        ((scales[j] & 63) as u32, (scales[j + 4] & 63) as u32)
+                    } else {
+                        (
+                            (scales[j + 4] & 0x0f) as u32 | (((scales[j - 4] >> 6) as u32) << 4),
+                            ((scales[j + 4] >> 4) as u32) | (((scales[j] >> 6) as u32) << 4),
+                        )
+                    };
+                    sc[(r * blocks + b) * 8 + j] = d * s as f32;
+                    mn[(r * blocks + b) * 8 + j] = dmin * m as f32;
+                }
+                let qb = &mut q[r * cols + b * 256..r * cols + (b + 1) * 256];
+                for j in 0..4usize {
+                    let q8 = &qs[j * 32..j * 32 + 32];
+                    for l in 0..32usize {
+                        let qv = q8[l];
+                        qb[j * 64 + l] = (qv & 0x0f) as f32;
+                        qb[j * 64 + 32 + l] = (qv >> 4) as f32;
+                    }
+                }
+            }
+        }
+        Some(Self { rows, cols, q, sc, mn })
+    }
+
+    pub fn dot_rows(&self, x: &[f32], y: &mut [f32]) {
+        let blocks = self.cols / 256;
+        for r in 0..self.rows {
+            let qrow = &self.q[r * self.cols..(r + 1) * self.cols];
+            let scr = &self.sc[r * blocks * 8..(r + 1) * blocks * 8];
+            let mnr = &self.mn[r * blocks * 8..(r + 1) * blocks * 8];
+            let mut acc = 0.0f32;
+            for b in 0..blocks {
+                let xb = &x[b * 256..b * 256 + 256];
+                let qb = &qrow[b * 256..b * 256 + 256];
+                for j in 0..4usize {
+                    let q = &qb[j * 64..j * 64 + 64];
+                    let xlo = &xb[j * 64..j * 64 + 32];
+                    let xhi = &xb[j * 64 + 32..j * 64 + 64];
+                    let mut s_lo = 0.0f32;
+                    let mut s_hi = 0.0f32;
+                    let mut sx_lo = 0.0f32;
+                    let mut sx_hi = 0.0f32;
+                    for l in 0..32usize {
+                        let a = xlo[l];
+                        let c = xhi[l];
+                        s_lo += q[l] * a;
+                        s_hi += q[32 + l] * c;
+                        sx_lo += a;
+                        sx_hi += c;
+                    }
+                    let s1 = scr[b * 8 + 2 * j];
+                    let s2 = scr[b * 8 + 2 * j + 1];
+                    let m1 = mnr[b * 8 + 2 * j];
+                    let m2 = mnr[b * 8 + 2 * j + 1];
+                    acc += s1 * s_lo - m1 * sx_lo + s2 * s_hi - m2 * sx_hi;
+                }
+            }
+            y[r] = acc;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q4k_prepared_rows_match_row_dot_bits() {
+        let rows = 4usize;
+        let cols = 512usize;
+        let blocks = cols / 256;
+        let mut bytes = vec![0u8; rows * blocks * 144];
+        let mut s = 0x12345678u32;
+        let mut rnd = || { s = s.wrapping_mul(1664525).wrapping_add(1013904223); s };
+        for r in 0..rows {
+            for b in 0..blocks {
+                let base = (r * blocks + b) * 144;
+                let blk = &mut bytes[base..base + 144];
+                for v in blk.iter_mut() { *v = (rnd() >> 16) as u8; }
+                blk[0] = 0x00; blk[1] = 0x38; // d ~ 0.5
+                blk[2] = 0x00; blk[3] = 0x30; // dmin ~ 0.125
+            }
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.017).sin()) * 0.7).collect();
+        let prep = Q4KPrepared::from_rows(&bytes, rows, cols).unwrap();
+        let mut y = vec![0.0f32; rows];
+        prep.dot_rows(&x, &mut y);
+        for r in 0..rows {
+            let rb = &bytes[r * blocks * 144..(r + 1) * blocks * 144];
+            let refv = row_dot(GGML_TYPE_Q4_K, rb, &x).unwrap();
+            assert_eq!(y[r].to_bits(), refv.to_bits(), "row {r}");
+        }
+    }
 
     #[test]
     fn f16_roundtrip_values() {

@@ -122,17 +122,22 @@ impl Qwen4Model {
         crate::prof::add(&crate::prof::HC_NORM, tn);
         let inv_hc = 1.0f32 / hc as f32;
         if crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_HC_FUSE") && dm <= 2048 && hc <= 4 {
-            let inj = match inject_name {
-                Some(name) => self.ws.matvec(name, &xn)?,
-                None => vec![0.0f32; hc],
-            };
-            if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
             let down = format!("{prefix}_down.weight");
             let up = format!("{prefix}_up.weight");
             if let (Some(dh), Some(uh)) = (self.ws.dense_handle(&down), self.ws.dense_handle(&up)) {
-                let mut mix = vec![0.0f32; dm];
-                if crate::npu::hc_mix(dh, uh, &xn, dm, hc, &mut mix) {
-                    return Ok((mix, inj));
+                if let Some(iname) = inject_name {
+                    if let Some(ih) = self.ws.dense_handle(iname) {
+                        let mut mix = vec![0.0f32; dm];
+                        let mut inj = vec![0.0f32; hc];
+                        if crate::npu::hc_mix_inj(dh, uh, ih, &xn, dm, hc, &mut mix, &mut inj) {
+                            return Ok((mix, inj));
+                        }
+                    }
+                } else {
+                    let mut mix = vec![0.0f32; dm];
+                    if crate::npu::hc_mix(dh, uh, &xn, dm, hc, &mut mix) {
+                        return Ok((mix, vec![0.0f32; hc]));
+                    }
                 }
             }
         }
@@ -146,7 +151,7 @@ impl Qwen4Model {
             // Small Q4_K tensors (rows < 32) use a DSP exact-f32 dot kernel
             // (kind 4) that matches the host row_dot bit for bit, so this
             // preserves the logits while removing the CPU matvec.
-            if crate::npu::env_flag("HEXORA_HC_BATCH", true) && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
+            if crate::npu::env_flag("HEXORA_HC_BATCH", false) && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH") {
                 let names = [format!("{prefix}_down.weight"), iname.to_string()];
                 if let Some([dn, ij]) = self.ws.try_batch(&names, &xn) {
                     if ij.len() == hc { inj_pre = Some(ij); down_pre = Some(dn); }

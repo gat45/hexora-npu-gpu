@@ -1512,17 +1512,30 @@ static void hex_queue_worker(void* arg) {
                             (int)b, (float*)(bp + yoff), (int)c, c, b, d);
                         status = (r == AEE_SUCCESS) ? 1u : 0u;
                     }
-                } else if (op == 4u) { // fused HC mix: xn@128 -> mix@65664
+                } else if (op == 4u) { // fused HC mix: xn@128 -> mix@65664 (+ optional inject@y2off)
                     const uint32_t xoff = 128u, yoff = 65664u;
                     uint32_t dm = 0, hc = 0, dslot = 0, uslot = 0, low = 0, dk = 0, uk = 0;
                     __builtin_memcpy(&dm, bp + 0, 4); __builtin_memcpy(&hc, bp + 4, 4);
                     __builtin_memcpy(&dslot, bp + 8, 4); __builtin_memcpy(&uslot, bp + 12, 4);
                     __builtin_memcpy(&low, bp + 16, 4); __builtin_memcpy(&dk, bp + 20, 4);
                     __builtin_memcpy(&uk, bp + 24, 4);
+                    uint32_t islot = 0, irows = 0, ikind = 0, y2off = 0, magic = 0;
+                    __builtin_memcpy(&islot, bp + 28, 4); __builtin_memcpy(&irows, bp + 32, 4);
+                    __builtin_memcpy(&ikind, bp + 36, 4); __builtin_memcpy(&y2off, bp + 40, 4);
+                    __builtin_memcpy(&magic, bp + 100, 4);
+                    int with_inj = magic == 0x48434d58u;
                     uint64_t d = (uint64_t)dm * hc;
+                    int inj_ok = 1;
+                    if (with_inj) {
+                        if (irows != hc || ikind != 4u || islot >= HEXORA_NDENSE_MAP ||
+                            !g_dense_va[islot] ||
+                            (uint64_t)irows * (d / 256u) * 144u > g_dense_sz[islot] ||
+                            y2off + (uint64_t)hc * 4u > buf.size || (y2off & 3u)) inj_ok = 0;
+                        else if (y2off + (uint64_t)hc * 4u > yoff && y2off < yoff + (uint64_t)dm * 4u) inj_ok = 0;
+                    }
                     if (dm >= 1u && dm <= 2048u && hc >= 1u && hc <= 4u && low >= 1u && low <= 512u &&
                         dslot < HEXORA_NDENSE_MAP && uslot < HEXORA_NDENSE_MAP &&
-                        g_dense_va[dslot] && g_dense_va[uslot] &&
+                        g_dense_va[dslot] && g_dense_va[uslot] && inj_ok &&
                         yoff + (uint64_t)dm * 4u <= buf.size && (uint64_t)xoff + d * 4u <= yoff) {
                         static float* hx_xn = NULL;
                         static float* hx_lo = NULL;
@@ -1535,6 +1548,13 @@ static void hex_queue_worker(void* arg) {
                         if (hx_xn && hx_lo && hx_g) {
                             const float* xn = (const float*)(bp + xoff);
                             float* mix = (float*)(bp + yoff);
+                            if (with_inj) {
+                                if (!dense_matvec_q4k_exact_f32(g_dense_va[islot], xn,
+                                        (float*)(bp + y2off), irows, (uint32_t)d)) {
+                                    status = 0u;
+                                    goto op4_done;
+                                }
+                            }
                             AEEResult r = hexora_npu_dense_matvec(0, dslot, xn, (int)d, hx_lo,
                                 (int)low, low, (uint32_t)d, dk);
                             if (r == AEE_SUCCESS) {
@@ -1551,6 +1571,7 @@ static void hex_queue_worker(void* arg) {
                                 hx_hc_combine_exact(xn, hx_g, mix, dm, hc, inv);
                                 status = 1u;
                             }
+op4_done: ;
                         }
                     }
                 } else if (op == 5u) { // multi-op batch (opbatch): descriptor table
