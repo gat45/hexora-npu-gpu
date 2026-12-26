@@ -14,6 +14,45 @@ typedef struct {
 } HxHistory;
 static HxHistory hx_recent[HX_HISTORY];
 static uint64_t hx_hits_ahead,hx_hints,hx_advice_errors;
+// Look-ahead advice from the Rust predictor (top-k + residual momentum).
+// It only issues page-cache advice and counts useful predictions; it never
+// changes cache contents or selects experts.
+typedef struct {
+    int n, pending;
+    dev_t dev; ino_t ino;
+    off_t offsets[HX_ROUTES];
+} HxPrediction;
+static HxPrediction hx_pred[HX_HISTORY];
+static uint64_t hx_pred_issued, hx_pred_useful, hx_pred_matched, hx_pred_advice_errors;
+
+int hexora_client_advise(const char* path,int layer,int layers,const uint32_t* ids,
+                         int count,int bytes) {
+    if (!path || !ids || layer<0 || layers<=0 || layer>=layers || layers>HX_HISTORY ||
+        count<1 || count>HX_ROUTES || bytes<=0) return -1;
+    hx_pred_issued += (uint64_t)count;
+    HxPrediction* p=&hx_pred[layer];
+    p->n=p->pending=0;
+    int fd=open(path,O_RDONLY);
+    if (fd<0) return -2;
+    struct stat st;
+    if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size<(off_t)bytes) {
+        close(fd); return -3;
+    }
+    p->dev=st.st_dev; p->ino=st.st_ino;
+    for (int i=0;i<count;i++) {
+        uint64_t off=(uint64_t)ids[i]*bytes;
+        if (off>(uint64_t)st.st_size-(uint64_t)bytes) continue;
+        off_t o=(off_t)off;
+        int dup=0;
+        for (int j=0;j<p->n;j++) if (p->offsets[j]==o) { dup=1; break; }
+        if (dup) continue;
+        if (posix_fadvise(fd,o,bytes,POSIX_FADV_WILLNEED)) ++hx_pred_advice_errors;
+        p->offsets[p->n++]=o;
+    }
+    p->pending=p->n>0;
+    close(fd);
+    return 0;
+}
 
 // Advice only. Never publish speculative data to a mapped slot.
 static void hx_predict(int layer,int layers,int bytes) {
@@ -57,6 +96,8 @@ static void hx_reset_plan(void) {
     for (int i=0;i<HX_HISTORY;i++)
         if (hx_recent[i].fd_plus_one) close(hx_recent[i].fd_plus_one-1);
     memset(hx_recent,0,sizeof hx_recent);
+    memset(hx_pred,0,sizeof hx_pred);
+    hx_pred_issued=hx_pred_useful=hx_pred_matched=hx_pred_advice_errors=0;
     hx_hits_ahead=hx_hints=hx_advice_errors=0;
     hx_width=hx_item=0;
     hx_read_bytes=hx_hits=hx_groups=0;
@@ -147,6 +188,12 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
             }
         }
         if (pick[r]<0) {
+            HxPrediction* pr=&hx_pred[layer];
+            if (pr->pending && pr->dev==before.st_dev && pr->ino==before.st_ino)
+                for (int j=0;j<pr->n;j++)
+                    if (pr->offsets[j]==(off_t)off) {
+                        ++hx_pred_matched; ++hx_pred_useful; pr->offsets[j]=-1; break;
+                    }
             int predicted=0;
             if (hx_ahead && layers<=HX_HISTORY) {
                 HxHistory* h=&hx_recent[layer];
@@ -160,6 +207,7 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
                 ++hx_advice_errors;
         }
     }
+    hx_pred[layer].pending=0;
     for (int r=0;r<count;r++) {
         int i=pick[r];
         if (i<0) {
@@ -198,9 +246,10 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
     }
     if (fexp_profile && layer==layers-1)
-        fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu\n",
+        fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu pred_issued=%llu pred_matched=%llu pred_useful=%llu pred_errors=%llu\n",
             (unsigned long long)hx_groups,(unsigned long long)hx_hits,
-            (unsigned long long)hx_read_bytes,banks,hx_width,keep,(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead,(unsigned long long)hx_advice_errors);
+            (unsigned long long)hx_read_bytes,banks,hx_width,keep,(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead,(unsigned long long)hx_advice_errors,
+            (unsigned long long)hx_pred_issued,(unsigned long long)hx_pred_matched,(unsigned long long)hx_pred_useful,(unsigned long long)hx_pred_advice_errors);
 done:
     close(fd);
     if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;
