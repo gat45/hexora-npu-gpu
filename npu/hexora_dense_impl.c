@@ -774,10 +774,15 @@ typedef struct {
     float* norm_w;
     float* conv_st;
     float* ssm_st;
+    float* dt_bias;
+    float* a_weight;
 } HxSsmLayer;
 static HxSsmLayer g_ssm[64];
 static float* g_ssm_att;
 static float* g_ssm_conv;
+static float* g_ssm_proj;
+static float* g_ssm_beta;
+static float* g_ssm_alpha;
 
 #pragma clang fp contract(off)
 typedef struct { uint32_t cc, dc, keep; const float* mixed; float* conv_out;
@@ -856,66 +861,10 @@ static void hx_ssm_delta_job(void* a, unsigned tid, unsigned n) {
         }
     }
 }
-static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t bsize) {
-    if (sub == 2u) {
-        for (int l = 0; l < 64; ++l) {
-            HxSsmLayer* L = &g_ssm[l];
-            if (!L->inited) continue;
-            memset(L->conv_st, 0, (size_t)(L->dc - 1u) * L->cc * 4u);
-            memset(L->ssm_st, 0, (size_t)L->nv * L->ds * L->ds * 4u);
-        }
-        return 1;
-    }
-    if (layer >= 64u || !bp || bsize < 64u) return 0;
-    uint32_t h[16];
-    __builtin_memcpy(h, bp, 64);
-    HxSsmLayer* L = &g_ssm[layer];
-    if (sub == 0u) {
-        uint32_t dc = h[0], cc = h[1], ds = h[2], nv = h[3], nkh = h[4], inner = h[14];
-        if (dc < 1u || dc > 8u || cc < 1u || cc > 16384u || ds < 1u || ds > 512u ||
-            nv < 1u || nv > 128u || nkh < 1u || nkh > 64u || inner < 1u || inner > 16384u ||
-            cc != 2u * nkh * ds + inner) return 0;
-        uint64_t cw_bytes = (uint64_t)dc * cc * 4u;
-        if (64u + cw_bytes + (uint64_t)ds * 4u > bsize) return 0;
-        if (L->inited) {
-            free(L->conv_w); free(L->norm_w); free(L->conv_st); free(L->ssm_st);
-            memset(L, 0, sizeof(*L));
-        }
-        L->dc = dc; L->cc = cc; L->ds = ds; L->nv = nv; L->nkh = nkh; L->kd = nkh * ds; L->inner = inner;
-        L->conv_w = (float*)malloc((size_t)cw_bytes);
-        L->norm_w = (float*)malloc((size_t)ds * 4u);
-        L->conv_st = (float*)malloc((size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
-        L->ssm_st = (float*)malloc((size_t)nv * ds * ds * 4u);
-        if (!L->conv_w || !L->norm_w || !L->conv_st || !L->ssm_st) {
-            free(L->conv_w); free(L->norm_w); free(L->conv_st); free(L->ssm_st);
-            memset(L, 0, sizeof(*L));
-            return 0;
-        }
-        __builtin_memcpy(L->conv_w, bp + 64u, (size_t)cw_bytes);
-        __builtin_memcpy(L->norm_w, bp + 64u + cw_bytes, (size_t)ds * 4u);
-        memset(L->conv_st, 0, (size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
-        memset(L->ssm_st, 0, (size_t)nv * ds * ds * 4u);
-        if (!g_ssm_att) g_ssm_att = (float*)malloc(16384u * 4u);
-        if (!g_ssm_conv) g_ssm_conv = (float*)malloc(16384u * 4u);
-        if (!g_ssm_att || !g_ssm_conv) return 0;
-        L->inited = 1;
-        return 1;
-    }
-    if (sub != 1u || !L->inited) return 0;
+static int hx_ssm_run_core(HxSsmLayer* L, const float* mixed, const float* z,
+                           const float* beta_in, const float* alpha_in, float eps,
+                           uint32_t slot, uint32_t dkind, float* y, uint32_t embd) {
     uint32_t dc = L->dc, cc = L->cc, ds = L->ds, nv = L->nv, nkh = L->nkh, kd = L->kd, inner = L->inner;
-    uint32_t mixed_off = h[6], z_off = h[7], beta_off = h[8], alpha_off = h[9];
-    uint32_t y_off = h[10], slot = h[11], dkind = h[12], eps_bits = h[13], inner_h = h[14], embd = h[15];
-    if (inner_h != inner || embd < 1u || embd > 16384u) return 0;
-    if ((uint64_t)mixed_off + (uint64_t)cc * 4u > bsize ||
-        (uint64_t)z_off + (uint64_t)inner * 4u > bsize ||
-        (uint64_t)beta_off + (uint64_t)nv * 4u > bsize ||
-        (uint64_t)alpha_off + (uint64_t)nv * 4u > bsize ||
-        (uint64_t)y_off + (uint64_t)embd * 4u > bsize) return 0;
-    const float* mixed = (const float*)(bp + mixed_off);
-    const float* z = (const float*)(bp + z_off);
-    const float* beta_in = (const float*)(bp + beta_off);
-    const float* alpha_in = (const float*)(bp + alpha_off);
-    float eps; __builtin_memcpy(&eps, &eps_bits, 4);
     float* conv_out = g_ssm_conv;
     float* att = g_ssm_att;
     uint32_t keep = dc - 1u;
@@ -939,10 +888,124 @@ static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t b
         if (nv >= 4u) hex_pool_run(hx_ssm_delta_job, &dp, 4u);
         else hx_ssm_delta_job(&dp, 0u, 1u);
     }
-    AEEResult r = hexora_npu_dense_matvec(0, slot, att, (int)inner, (float*)(bp + y_off),
-        (int)embd, embd, inner, dkind);
+    AEEResult r = hexora_npu_dense_matvec(0, slot, att, (int)inner, y, (int)embd, embd, inner, dkind);
     return r == AEE_SUCCESS;
 }
+
+static int hx_ssm_op(uint32_t layer, uint32_t sub, const uint8_t* bp, uint64_t bsize) {
+    if (sub == 2u) {
+        for (int l = 0; l < 64; ++l) {
+            HxSsmLayer* L = &g_ssm[l];
+            if (!L->inited) continue;
+            memset(L->conv_st, 0, (size_t)(L->dc - 1u) * L->cc * 4u);
+            memset(L->ssm_st, 0, (size_t)L->nv * L->ds * L->ds * 4u);
+        }
+        return 1;
+    }
+    if (layer >= 64u || !bp || bsize < 128u) return 0;
+    uint32_t h[32];
+    __builtin_memcpy(h, bp, 128);
+    HxSsmLayer* L = &g_ssm[layer];
+    if (sub == 0u) {
+        uint32_t dc = h[0], cc = h[1], ds = h[2], nv = h[3], nkh = h[4], inner = h[14];
+        if (dc < 1u || dc > 8u || cc < 1u || cc > 16384u || ds < 1u || ds > 512u ||
+            nv < 1u || nv > 128u || nkh < 1u || nkh > 64u || inner < 1u || inner > 16384u ||
+            cc != 2u * nkh * ds + inner) return 0;
+        uint64_t cw_bytes = (uint64_t)dc * cc * 4u;
+        uint64_t total = 64u + cw_bytes + (uint64_t)ds * 4u + (uint64_t)nv * 8u;
+        if (total > bsize) return 0;
+        if (L->inited) {
+            free(L->conv_w); free(L->norm_w); free(L->conv_st); free(L->ssm_st);
+            free(L->dt_bias); free(L->a_weight);
+            memset(L, 0, sizeof(*L));
+        }
+        L->dc = dc; L->cc = cc; L->ds = ds; L->nv = nv; L->nkh = nkh; L->kd = nkh * ds; L->inner = inner;
+        L->conv_w = (float*)malloc((size_t)cw_bytes);
+        L->norm_w = (float*)malloc((size_t)ds * 4u);
+        L->dt_bias = (float*)malloc((size_t)nv * 4u);
+        L->a_weight = (float*)malloc((size_t)nv * 4u);
+        L->conv_st = (float*)malloc((size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
+        L->ssm_st = (float*)malloc((size_t)nv * ds * ds * 4u);
+        if (!L->conv_w || !L->norm_w || !L->dt_bias || !L->a_weight || !L->conv_st || !L->ssm_st) {
+            free(L->conv_w); free(L->norm_w); free(L->dt_bias); free(L->a_weight);
+            free(L->conv_st); free(L->ssm_st);
+            memset(L, 0, sizeof(*L));
+            return 0;
+        }
+        uint64_t off = 64u;
+        __builtin_memcpy(L->conv_w, bp + off, (size_t)cw_bytes); off += cw_bytes;
+        __builtin_memcpy(L->norm_w, bp + off, (size_t)ds * 4u); off += (uint64_t)ds * 4u;
+        __builtin_memcpy(L->dt_bias, bp + off, (size_t)nv * 4u); off += (uint64_t)nv * 4u;
+        __builtin_memcpy(L->a_weight, bp + off, (size_t)nv * 4u);
+        memset(L->conv_st, 0, (size_t)((dc - 1u) ? (dc - 1u) : 1u) * cc * 4u);
+        memset(L->ssm_st, 0, (size_t)nv * ds * ds * 4u);
+        if (!g_ssm_att) g_ssm_att = (float*)malloc(16384u * 4u);
+        if (!g_ssm_conv) g_ssm_conv = (float*)malloc(16384u * 4u);
+        if (!g_ssm_att || !g_ssm_conv) return 0;
+        L->inited = 1;
+        return 1;
+    }
+    if (!L->inited) return 0;
+    uint32_t dc = L->dc, cc = L->cc, inner = L->inner, nv = L->nv;
+    float eps; __builtin_memcpy(&eps, &h[13], 4);
+    if (sub == 1u) {
+        uint32_t mixed_off = h[6], z_off = h[7], beta_off = h[8], alpha_off = h[9];
+        uint32_t y_off = h[10], slot = h[11], dkind = h[12], inner_h = h[14], embd = h[15];
+        if (inner_h != inner || embd < 1u || embd > 16384u) return 0;
+        if ((uint64_t)mixed_off + (uint64_t)cc * 4u > bsize ||
+            (uint64_t)z_off + (uint64_t)inner * 4u > bsize ||
+            (uint64_t)beta_off + (uint64_t)nv * 4u > bsize ||
+            (uint64_t)alpha_off + (uint64_t)nv * 4u > bsize ||
+            (uint64_t)y_off + (uint64_t)embd * 4u > bsize) return 0;
+        return hx_ssm_run_core(L, (const float*)(bp + mixed_off), (const float*)(bp + z_off),
+            (const float*)(bp + beta_off), (const float*)(bp + alpha_off), eps,
+            slot, dkind, (float*)(bp + y_off), embd);
+    }
+    if (sub == 3u) {
+        // Fused GDN layer op: projections [qkv, gate, beta, alpha] + conv/L2/delta
+        // + output norm/gating + ssm_out matvec in a single opbatch request.
+        uint32_t xn_off = h[0], y_off = h[1], embd = h[2], inner_h = h[3], nv_h = h[4];
+        uint32_t qkv_slot = h[16], qkv_rows = h[17], qkv_kind = h[18];
+        uint32_t gate_slot = h[19], gate_rows = h[20], gate_kind = h[21];
+        uint32_t beta_slot = h[22], beta_rows = h[23], beta_kind = h[24];
+        uint32_t alpha_slot = h[25], alpha_rows = h[26], alpha_kind = h[27];
+        uint32_t out_slot = h[28], out_rows = h[29], out_kind = h[30];
+        if (inner_h != inner || nv_h != nv || embd < 32u || embd > 16384u || (embd & 31u)) return 0;
+        if (qkv_rows != cc || gate_rows != inner || beta_rows != nv || alpha_rows != nv) return 0;
+        if (out_rows != embd) return 0;
+        if (qkv_kind > 4u || gate_kind > 4u || beta_kind > 4u || alpha_kind > 4u || out_kind > 4u) return 0;
+        uint32_t slots[5] = { qkv_slot, gate_slot, beta_slot, alpha_slot, out_slot };
+        for (int i = 0; i < 5; ++i)
+            if (slots[i] >= HEXORA_NDENSE_MAP || !g_dense_va[slots[i]]) return 0;
+        if ((uint64_t)xn_off + (uint64_t)embd * 4u > bsize ||
+            (uint64_t)y_off + (uint64_t)embd * 4u > bsize) return 0;
+        uint32_t total = cc + inner + 2u * nv;
+        if (!g_ssm_proj) g_ssm_proj = (float*)malloc((size_t)total * 4u);
+        if (!g_ssm_beta) g_ssm_beta = (float*)malloc(128u * 4u);
+        if (!g_ssm_alpha) g_ssm_alpha = (float*)malloc(128u * 4u);
+        if (!g_ssm_proj || !g_ssm_beta || !g_ssm_alpha) return 0;
+        uint32_t plan[12] = { qkv_slot, cc, qkv_kind, gate_slot, inner, gate_kind,
+                              beta_slot, nv, beta_kind, alpha_slot, nv, alpha_kind };
+        AEEResult pr = hexora_npu_dense_batch(0, plan, 12, (const float*)(bp + xn_off), (int)embd,
+            g_ssm_proj, (int)total, 1u);
+        if (pr != AEE_SUCCESS) return 0;
+        float* mixed = g_ssm_proj;
+        float* z = g_ssm_proj + cc;
+        float* blog = g_ssm_proj + cc + inner;
+        float* alog = blog + nv;
+        for (uint32_t vh = 0; vh < nv; ++vh) {
+            g_ssm_beta[vh] = hx_sigmoid_exact(blog[vh]);
+            float al = alog[vh] + L->dt_bias[vh];
+            float sp = (al > 20.0f) ? al : hx_logf_exact(1.0f + hx_expf_exact(al));
+            float av = sp * L->a_weight[vh];
+            g_ssm_alpha[vh] = hx_expf_exact(av);
+        }
+        return hx_ssm_run_core(L, mixed, z, g_ssm_beta, g_ssm_alpha, eps,
+            out_slot, out_kind, (float*)(bp + y_off), embd);
+    }
+    return 0;
+}
+
 #pragma clang fp contract(on)
 
 AEEResult __QAIC_IMPL(hexora_npu_dense_ffn)(remote_handle64 h, uint32 slot, const float* x, int xLen,
@@ -1325,6 +1388,7 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
 
 
 

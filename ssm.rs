@@ -103,6 +103,42 @@ pub fn ssm_step(
     if st.cc != cc || st.ds != ds || st.nv != nv { return Err("ssm state shape mismatch".into()); }
     let p = format!("blk.{layer}");
 
+    // Opt-in exact GDN/SSM opbatch on DSP: projections [qkv, gate, beta, alpha]
+    // + conv/silu + L2 + delta-rule + norm/gate + ssm_out in ONE op (op=6 sub 3),
+    // with table-exact exp/log and persistent state in DSP heap. Bit-identical.
+    if crate::npu::env_flag("HEXORA_GDN_EXACT", false) && crate::npu::available() {
+        let bit = 1u64 << layer;
+        if INIT_MASK.load(Ordering::Relaxed) & bit == 0 {
+            let cw = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
+            let nw = ws.tensor_f32(&format!("{p}.ssm_norm.weight"))?;
+            let dtb = ws.tensor_f32(&format!("{p}.ssm_dt.bias"))?;
+            let aw = ws.tensor_f32(&format!("{p}.ssm_a"))?;
+            if cw.len() == dc * cc && nw.len() == ds && dtb.len() == nv && aw.len() == nv
+                && crate::npu::gdn_init(layer, dc, cc, ds, nv, nkh, inner, &cw, &nw, &dtb, &aw) {
+                INIT_MASK.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        if INIT_MASK.load(Ordering::Relaxed) & bit != 0 {
+            let hq = ws.dense_handle(&format!("{p}.attn_qkv.weight"));
+            let hg = ws.dense_handle(&format!("{p}.attn_gate.weight"));
+            let hb = ws.dense_handle(&format!("{p}.ssm_beta.weight"));
+            let ha = ws.dense_handle(&format!("{p}.ssm_alpha.weight"));
+            let ho = ws.dense_handle(&format!("{p}.ssm_out.weight"));
+            match (hq, hg, hb, ha, ho) {
+                (Some(hq), Some(hg), Some(hb), Some(ha), Some(ho)) => {
+                    let mut out = vec![0.0f32; e];
+                    let tf = std::time::Instant::now();
+                    let ok = crate::npu::gdn_step_fused(layer, xn, e, cc, inner, nv,
+                        hq, hg, hb, ha, ho, cfg.rms_eps, &mut out);
+                    crate::prof::add(&crate::prof::SSM_DELTA, tf);
+                    if ok { return Ok(out); }
+                    return Err("HEXORA_GDN_EXACT: DSP fused step failed".into());
+                }
+                _ => return Err("HEXORA_GDN_EXACT: handles denses indisponibles (HEXORA_NPU_DENSE=1?)".into()),
+            }
+        }
+    }
+
     let _tj = std::time::Instant::now();
     let [mixed, z, beta_logits, alpha_logits] = ws.projections([
         format!("{p}.attn_qkv.weight"),
@@ -128,29 +164,6 @@ pub fn ssm_step(
         let al = alpha_logits[h] + dt_bias[h];
         let sp = if al > 20.0 { al } else { (1.0 + al.exp()).ln() };
         alpha[h] = (sp * a[h]).exp();
-    }
-    // Opt-in exact GDN/SSM layer on DSP (table-exact exp/log, state resident
-    // in DSP heap). Off by default; bit-identical to the host reference.
-    if crate::npu::env_flag("HEXORA_GDN_EXACT", false) && crate::npu::available() {
-        let bit = 1u64 << layer;
-        if INIT_MASK.load(Ordering::Relaxed) & bit == 0 {
-            let cw = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
-            let nw = ws.tensor_f32(&format!("{p}.ssm_norm.weight"))?;
-            if cw.len() == dc * cc && nw.len() == ds
-                && crate::npu::gdn_init(layer, dc, cc, ds, nv, nkh, inner, &cw, &nw) {
-                INIT_MASK.fetch_or(bit, Ordering::Relaxed);
-            }
-        }
-        if INIT_MASK.load(Ordering::Relaxed) & bit != 0 {
-            let handle = ws.dense_handle(&format!("{p}.ssm_out.weight"))
-                .ok_or_else(|| "HEXORA_GDN_EXACT: ssm_out handle indisponible".to_string())?;
-            let mut out = vec![0.0f32; e];
-            if crate::npu::gdn_step(layer, &mixed, cc, &z, inner, &beta, &alpha, nv,
-                                    cfg.rms_eps, handle, &mut out, e) {
-                return Ok(out);
-            }
-            return Err("HEXORA_GDN_EXACT: DSP step failed".into());
-        }
     }
     let conv_w = ws.tensor_f32(&format!("{p}.ssm_conv1d.weight"))?;
     // GGUF dims [taps, channels] -> flat [channel][tap]
