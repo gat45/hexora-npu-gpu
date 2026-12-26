@@ -5,13 +5,19 @@
 //! decodes those tiles on CPU for reference/exactness checks.
 
 use crate::mmap::MappedFile;
-use crate::quant::{f16_to_f32, row_dot, GGML_TYPE_Q4_0};
+use crate::quant::f16_to_f32;
 use std::path::{Path, PathBuf};
 
 pub const Q4_0_BLOCK: usize = 32;
 pub const Q4_0_BLOCK_BYTES: usize = 18;
 pub const HTP_TILE_BYTES: usize = 576;
 pub const HTP_TILE_ROWS: usize = 32;
+
+/// The disk format stores adjacent columns in the two nibbles of a byte.
+#[inline]
+fn tile_weight(tile: &[u8], row: usize, column: usize) -> u8 {
+    (tile[(column / 2) * HTP_TILE_ROWS + row] >> (4 * (column % 2))) & 15
+}
 
 pub struct ExpertLayer {
     path: PathBuf,
@@ -25,13 +31,13 @@ pub struct ExpertLayer {
 
 impl ExpertLayer {
     pub fn open(path: &Path, n_expert: usize, n_embd: usize, expert_ff: usize) -> Result<Self, String> {
-        if n_embd % 32 != 0 || expert_ff % 32 != 0 {
+        if n_embd == 0 || expert_ff == 0 || n_expert == 0 || n_embd % 32 != 0 || expert_ff % 32 != 0 {
             return Err("expert dimensions must be multiples of 32".into());
         }
         let map = MappedFile::open(path).map_err(|e| format!("{path:?}: {e}"))?;
-        let bytes_per_tensor = n_embd * expert_ff / 32 * 18;
-        let expert_stride = bytes_per_tensor * 3;
-        let need = expert_stride * n_expert;
+        let bytes_per_tensor = (n_embd / 32).checked_mul(expert_ff).and_then(|v| v.checked_mul(18)).ok_or("expert tensor size overflow")?;
+        let expert_stride = bytes_per_tensor.checked_mul(3).ok_or("expert stride overflow")?;
+        let need = expert_stride.checked_mul(n_expert).ok_or("expert file size overflow")?;
         if map.len() < need {
             return Err(format!("expert layer {:?}: {} bytes < expected {}", path, map.len(), need));
         }
@@ -56,22 +62,31 @@ impl ExpertLayer {
         let tile_idx = ct * n_k_tiles + kt;
         let tile_off = mat_base + tile_idx * HTP_TILE_BYTES;
         let tile = self.map.slice(tile_off as u64, HTP_TILE_BYTES).ok_or("tile outside expert file")?;
-        // unpack_tile_row_4bit: qs[2i] = low nibble of plane i + high nibble of plane i+8, etc.
-        let mut qs = [0u8; 16];
-        for i in 0..8 {
-            let lo = tile[i * 32 + r];
-            let hi = tile[(i + 8) * 32 + r];
-            qs[2 * i] = (lo & 0x0f) | ((hi & 0x0f) << 4);
-            qs[2 * i + 1] = (lo >> 4) | (hi & 0xf0);
+        // Read two independent 4-bit values in canonical GGML accumulation order.
+        // No reconstruction of the intermediate 16-byte row.
+        let mut sum = 0.0f32;
+        for j in 0..16 {
+            let low = tile_weight(tile, r, j) as f32 - 8.0;
+            let high = tile_weight(tile, r, j + 16) as f32 - 8.0;
+            sum += low * x_block[j];
+            sum += high * x_block[j + 16];
         }
-        let d = &tile[512 + 2 * r..512 + 2 * r + 2];
-        let mut block = [0u8; 18];
-        block[0] = d[0]; block[1] = d[1];
-        block[2..18].copy_from_slice(&qs);
-        row_dot(GGML_TYPE_Q4_0, &block, x_block)
+        let scale = f16_to_f32(u16::from_le_bytes([tile[512 + 2*r], tile[513 + 2*r]]));
+        Ok(0.0 + scale * sum)
     }
 
     fn matvec_tiled(&self, mat_base: usize, ne0: usize, ne1: usize, x: &[f32]) -> Result<Vec<f32>, String> {
+        if x.len() != ne0 { return Err(format!("cols {ne0} != input {}", x.len())); }
+        if ne0 == 0 || ne1 == 0 || ne0 % 32 != 0 || ne1 % 32 != 0 {
+            return self.matvec_tiled_reference(mat_base, ne0, ne1, x);
+        }
+        let bytes = (ne0 / 32).checked_mul(ne1 / 32)
+            .and_then(|n| n.checked_mul(HTP_TILE_BYTES)).ok_or("matrix size overflow")?;
+        let w = self.map.slice(mat_base as u64, bytes).ok_or("matrix outside expert file")?;
+        crate::adaptive_q4::run(w, ne0, ne1, x, || self.matvec_tiled_reference(mat_base, ne0, ne1, x))
+    }
+
+    fn matvec_tiled_reference(&self, mat_base: usize, ne0: usize, ne1: usize, x: &[f32]) -> Result<Vec<f32>, String> {
         if x.len() != ne0 { return Err(format!("cols {ne0} != input {}", x.len())); }
         let n_k_tiles = ne0 / 32;
         let mut y = vec![0.0f32; ne1];
@@ -118,17 +133,11 @@ impl ExpertLayer {
                 let tile_off = base + ((r / 32) * n_k + kt) * HTP_TILE_BYTES;
                 let tile = self.map.slice(tile_off as u64, HTP_TILE_BYTES).ok_or("tile outside file")?;
                 let rr = r % 32;
-                let mut qs = [0u8; 16];
-                for i in 0..8 {
-                    let lo = tile[i * 32 + rr];
-                    let hi = tile[(i + 8) * 32 + rr];
-                    qs[2 * i] = (lo & 0x0f) | ((hi & 0x0f) << 4);
-                    qs[2 * i + 1] = (lo >> 4) | (hi & 0xf0);
-                }
                 let o = (r * n_k + kt) * 18;
-                out[o] = tile[512 + 2 * rr];
-                out[o + 1] = tile[512 + 2 * rr + 1];
-                out[o + 2..o + 18].copy_from_slice(&qs);
+                out[o..o+2].copy_from_slice(&tile[512+2*rr..514+2*rr]);
+                for j in 0..32 {
+                    out[o + 2 + j % 16] |= tile_weight(tile, rr, j) << (4 * (j / 16));
+                }
             }
         }
         let _ = n_c;
@@ -139,8 +148,34 @@ impl ExpertLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quant::GGML_TYPE_Q4_0;
     use std::fs::File;
     use std::io::Write;
+
+    #[test]
+    fn direct_nibble_order_matches_ggml_row() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("expert_order_test_{}.bin", std::process::id()));
+        let mut bytes = vec![0u8; 3 * HTP_TILE_BYTES];
+        let mut rng = 45u32;
+        for tile in bytes.chunks_exact_mut(HTP_TILE_BYTES) {
+            for b in &mut tile[..512] {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; *b = rng as u8;
+            }
+            for r in 0..32 { tile[512+2*r..514+2*r].copy_from_slice(&0x3555u16.to_le_bytes()); }
+        }
+        File::create(&p).unwrap().write_all(&bytes).unwrap();
+        let layer = ExpertLayer::open(&p, 1, 32, 32).unwrap();
+        let x: Vec<f32> = (0..32).map(|k| (k as f32 - 15.0) / 11.0).collect();
+        let raw = layer.unpack_tensor_raw(0, 0).unwrap();
+        for r in 0..32 {
+            let expected = crate::quant::row_dot(GGML_TYPE_Q4_0, &raw[r*18..r*18+18], &x).unwrap();
+            let actual = layer.tiled_block_dot(0, 32, r, 0, &x).unwrap();
+            assert_eq!(expected.to_bits(), actual.to_bits());
+        }
+        let _ = std::fs::remove_file(p);
+    }
 
     #[test]
     fn synthetic_tiled_expert_ffn_all_ones_weights() {

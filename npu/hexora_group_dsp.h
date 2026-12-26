@@ -1,0 +1,41 @@
+// Keep the output matrix in router order. Rust retains the original reduction.
+AEEResult __QAIC_IMPL(hexora_npu_routed_group)(remote_handle64 h,
+        const uint32* slots,int n,const uint64* versions,int vn,
+        const float* x,int nx,float* y,int ny,uint32 embd,uint32 ff) {
+    (void)h;
+    uint64_t required;
+    if (!slots || !versions || !x || !y || n<1 || n>8 || vn!=n ||
+        nx<=0 || ny<=0 || (uint32)nx!=embd || (uint64_t)n*embd!=(uint32)ny ||
+        !ff || (ff&31u) || !embd || (embd&31u) ||
+        !hx_tile_bytes(ff,embd,576,3,&required) || required>0x7fffffffu)
+        return AEE_EBADPARM;
+    for (int i=0;i<n;i++) {
+        uint32 s=slots[i];
+        if (s>=HEXORA_NDENSE_MAP || !versions[i] || !g_dense_va[s] ||
+            g_dense_sz[s]<required) return AEE_EBADPARM;
+        for (int j=0;j<i;j++) if (slots[j]==s) return AEE_EBADPARM;
+    }
+    // One conservative global maintenance operation for the entire transaction.
+    qurt_mem_cache_clean((qurt_addr_t)0,(qurt_size_t)0,
+        QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL,QURT_MEM_DCACHE);
+    for (int i=0;i<n;i++) {
+        const uint8_t* w=g_dense_va[slots[i]];
+        for (size_t j=0;j<required;j+=64) Q6_dccleaninva_A((void*)(w+j));
+    }
+    HX_GROUP_SYNC();
+    Q8XBlock* q=prepare_x(x,embd);
+    float* tmp=(float*)malloc((size_t)ff*2*sizeof(float));
+    if (!q || !tmp) { free(q); free(tmp); return AEE_EFAILED; }
+    float* up=tmp+ff;
+    size_t span=(size_t)(required/3);
+    int ok=1;
+    for (int i=0;i<n && ok;i++) {
+        const uint8_t* w=g_dense_va[slots[i]];
+        ok=run_prepared(w,w+span,q,tmp,up,ff,embd,2,8,0);
+        if (!ok) break;
+        for (uint32 j=0;j<ff;j++) tmp[j]=silu_f32(tmp[j])*up[j];
+        ok=dense_matvec_expert576_hvx(w+2*span,tmp,y+(size_t)i*embd,embd,ff);
+    }
+    free(tmp); free(q);
+    return ok?AEE_SUCCESS:AEE_EFAILED;
+}

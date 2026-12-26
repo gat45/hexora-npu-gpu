@@ -94,8 +94,10 @@ pub fn ssm_step(
     if st.cc != cc || st.ds != ds || st.nv != nv { return Err("ssm state shape mismatch".into()); }
     let p = format!("blk.{layer}");
 
-    let mixed = ws.matvec(&format!("{p}.attn_qkv.weight"), xn)?;
-    let z = ws.matvec(&format!("{p}.attn_gate.weight"), xn)?;
+    let [mixed, z] = ws.projections([
+        format!("{p}.attn_qkv.weight"),
+        format!("{p}.attn_gate.weight"),
+    ],xn)?;
     if mixed.len() != cc || z.len() != inner {
         return Err(format!("ssm projections {} / {} != {cc} / {inner}", mixed.len(), z.len()));
     }

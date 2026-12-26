@@ -268,6 +268,8 @@ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_unmap)(remote_hand
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_matvec)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 rows, uint32 cols, uint32 kind) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_ffn)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_ffn576)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_routed_group)(remote_handle64 _h, const uint32* slots, int slotsLen, const uint64* versions, int versionsLen, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_batch)(remote_handle64 _h, const uint32* plan, int planLen, const float* x, int xLen, float* results, int resultsLen, uint32 dma) __QAIC_HEADER_ATTRIBUTE;
 #ifndef hexora_npu_URI
 #define hexora_npu_URI "file:///libhexora_npu_skel.so?hexora_npu_skel_handle_invoke&_modver=1.0"
 #endif /*hexora_npu_URI*/

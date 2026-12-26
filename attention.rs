@@ -145,13 +145,15 @@ pub fn attn_step(
     let idx_k_raw = ws.matvec(&format!("{p}.indexer.k_proj.weight"), xn)?;
     if idx_k_raw.len() != st.idx_dim { return Err(format!("indexer k_proj out {} != {}", idx_k_raw.len(), st.idx_dim)); }
     st.idx_k[pos * st.idx_dim..(pos + 1) * st.idx_dim].copy_from_slice(&idx_k_raw);
-    let qfull = ws.matvec(&format!("{p}.attn_q.weight"), xn)?;
+    let [qfull, kraw, vraw] = ws.projections([
+        format!("{p}.attn_q.weight"),
+        format!("{p}.attn_k.weight"),
+        format!("{p}.attn_v.weight"),
+    ],xn)?;
     if qfull.len() != 2 * nh * hd { return Err(format!("attn_q out {} != {}", qfull.len(), 2 * nh * hd)); }
     let q_norm = ws.tensor_f32(&format!("{p}.attn_q_norm.weight"))?;
     let k_norm = ws.tensor_f32(&format!("{p}.attn_k_norm.weight"))?;
     if q_norm.len() != hd || k_norm.len() != hd { return Err("q/k norm length mismatch".into()); }
-    let kraw = ws.matvec(&format!("{p}.attn_k.weight"), xn)?;
-    let vraw = ws.matvec(&format!("{p}.attn_v.weight"), xn)?;
     if kraw.len() != nkv * hd || vraw.len() != nkv * vd { return Err("k/v projection shape mismatch".into()); }
 
     // Split Q and gate per head: per head 2*hd values [Q hd | gate hd]

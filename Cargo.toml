@@ -1,0 +1,39 @@
+[package]
+name = "moteur"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["native-q4"]
+native-q4 = []
+
+[[bin]]
+name = "moteur_infer"
+path = "src/bin/moteur_infer.rs"
+[[bin]]
+name = "qwen4_run"
+path = "src/bin/qwen4_run.rs"
+[[bin]]
+name = "qwen4_serve"
+path = "src/bin/qwen4_serve.rs"
+[[bin]]
+name = "qwen_probe"
+path = "src/bin/qwen_probe.rs"
+[[bin]]
+name = "selftest"
+path = "src/bin/selftest.rs"
+[[bin]]
+name = "stream_probe"
+path = "src/bin/stream_probe.rs"
+[[bin]]
+name = "q4_tiled_ref"
+path = "src/bin/q4_tiled_ref.rs"
+[[bin]]
+name = "qsa_long_probe"
+path = "src/bin/qsa_long_probe.rs"
+

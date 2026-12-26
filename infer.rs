@@ -319,7 +319,7 @@ impl Model {
 
     /// Simple greedy/temperature generation with fresh KV cache.
     pub fn generate_tokens(&self, prompt: &str, cfg: &GenerationConfig, max_new: usize, seed: u64) -> Result<Vec<u32>, String> {
-        let ids = self.tokenizer.encode(prompt, true);
+        let ids = self.tokenizer.try_encode(prompt, true)?;
         if ids.is_empty() { return Err("empty prompt".into()); }
         let mut sess = self.new_session(ids.len() + max_new + 1);
         let mut logits = Vec::new();
@@ -331,7 +331,7 @@ impl Model {
         let mut last = logits;
         for _ in 0..max_new {
             let next = Self::sample(&last, cfg.temperature, seed.wrapping_add(out.len() as u64));
-            if next == self.tokenizer.eos_id { break; }
+            if self.tokenizer.is_eog(next) { break; }
             out.push(next);
             if out.len() >= max_new { break; }
             last = self.forward_token(next, pos, &mut sess)?;
