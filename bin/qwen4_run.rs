@@ -155,13 +155,10 @@ fn main() {
         let audit=logits_dir.is_some() || ["HEXORA_FEXP_PROFILE","HEXORA_BATCH_CHECK","HEXORA_NPU_DENSE_CHECK","HEXORA_NPU_EXPERT_CHECK","HEXORA_PROF"].iter().any(|k|moteur::npu::flag(k)) || std::env::var_os("HEXORA_EXPERT_TRACE").is_some();
         println!("HX_MODE audit={audit} batch={} dma={} vocab={} temperature={temperature} max_new={max_new}",moteur::npu::flag("HEXORA_DENSE_BATCH"),moteur::npu::flag("HEXORA_DMA"),m.cfg.n_vocab);
         let tp = Instant::now();
-        let mut logits = Vec::new();
-        for &id in &ids {
-            logits = match m.forward_token(id) {
-                Ok(v) => v,
-                Err(e) => { println!("QWEN4_PREFILL_FAIL {e}"); std::process::exit(1); }
-            };
-        }
+        let mut logits = match m.forward_tokens(&ids) {
+            Ok(v) => v,
+            Err(e) => { println!("QWEN4_PREFILL_FAIL {e}"); std::process::exit(1); }
+        };
         let pms = tp.elapsed().as_millis().max(1);
         println!("QWEN4_PREFILL_OK prompt_tokens={} ms={} tok_s={:.3}",
             ids.len(), pms, ids.len() as f64 * 1000.0 / pms as f64);

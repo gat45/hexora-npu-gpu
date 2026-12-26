@@ -229,6 +229,13 @@ impl Qwen4Model {
 
     /// Forward one token, updating all recurrent/KV/PLE states; returns logits [n_vocab].
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.forward_token_impl(token, true)
+    }
+
+    /// Forward one token. When `want_logits` is false the final HC head mixer
+    /// and the huge output projection are skipped (logits are only needed for
+    /// the last token of a prompt, not for every prefill token).
+    pub fn forward_token_impl(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, String> {
         if self.pos >= self.max_ctx { return Err(format!("context full at {}", self.max_ctx)); }
         self.init_vectors();
         let dm = self.cfg.n_embd;
@@ -317,12 +324,16 @@ impl Qwen4Model {
             Self::hc_combine(&mut res, &r.output, &inj2, hc, dm);
             t_moe += _tmo.elapsed();
         }
-        // final hyper-connection head mixer (no inject)
-        let _th = std::time::Instant::now();
-        let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
-        let logits = self.ws.matvec("output.weight", &cur)?;
-        t_head += _th.elapsed();
-        crate::prof::add(&crate::prof::HEAD, _th);
+        // final hyper-connection head mixer (no inject) + output projection;
+        // skipped for intermediate prompt tokens where logits are discarded.
+        let mut logits = Vec::new();
+        if want_logits {
+            let _th = std::time::Instant::now();
+            let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
+            logits = self.ws.matvec("output.weight", &cur)?;
+            t_head += _th.elapsed();
+            crate::prof::add(&crate::prof::HEAD, _th);
+        }
         if prof {
             let t = |c: &std::sync::atomic::AtomicU64| crate::prof::take(c) as f64 / 1000.0;
             eprintln!("HEXORA_P2 emb={:.1} ple={:.1} hc_norm={:.1} hc_inj={:.1} hc_down={:.1} hc_act={:.1} hc_up={:.1} hc_comb={:.1} ssm_proj={:.1} ssm_conv={:.1} ssm_delta={:.1} ssm_out={:.1} attn_proj={:.1} attn_core={:.1} attn_out={:.1} moe_router={:.1} moe_topk={:.1} moe_group={:.1} moe_shared={:.1} moe_rest={:.1} head={:.1}",
@@ -338,6 +349,19 @@ impl Qwen4Model {
                 t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
         }
         self.pos += 1;
+        Ok(logits)
+    }
+
+    /// Forward a prompt: only the last token computes logits; earlier tokens
+    /// advance state without running the output projection. Returns the last
+    /// token's logits (empty only if `tokens` is empty).
+    pub fn forward_tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() { return Ok(Vec::new()); }
+        let last = tokens.len() - 1;
+        let mut logits = Vec::new();
+        for (i, &id) in tokens.iter().enumerate() {
+            logits = self.forward_token_impl(id, i == last)?;
+        }
         Ok(logits)
     }
 }
@@ -420,10 +444,7 @@ impl Engine for Qwen4Engine {
             return Ok(());
         }
         self.model.reset();
-        let mut logits = Vec::new();
-        for &id in &ids {
-            logits = self.model.forward_token(id).map_err(EngineError::InvalidRequest)?;
-        }
+        let mut logits = self.model.forward_tokens(&ids).map_err(EngineError::InvalidRequest)?;
         let mut out_ids = Vec::new();
         let mut sent_len = 0usize;
         for step in 0..cfg.max_tokens.max(1) {

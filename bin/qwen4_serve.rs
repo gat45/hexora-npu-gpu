@@ -334,18 +334,13 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
     let prior_stats = moteur::npu::snapshot();
     model.reset();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    let mut failed = None;
-    for &id in &ids {
-        match model.forward_token(id) {
-            Ok(v) => logits = v,
-            Err(e) => { failed = Some(e); break; }
+    let mut logits = match model.forward_tokens(&ids) {
+        Ok(v) => v,
+        Err(e) => {
+            send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
+            return;
         }
-    }
-    if let Some(e) = failed {
-        send(&mut stream, "500 Internal Server Error", &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}", json_escape(&e)));
-        return;
-    }
+    };
     let mut out_ids = Vec::new();
     let mut seed = 42u64;
     let mut decode_failed = None;
