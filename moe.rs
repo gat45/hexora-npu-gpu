@@ -13,6 +13,8 @@ pub struct MoeResult {
     pub output: Vec<f32>,
     pub routes: Vec<(usize, f32)>,
     pub shared_gate: f32,
+    /// Actual router logits (used only to update look-ahead residual state).
+    pub router_logits: Vec<f32>,
 }
 
 /// Compute one qwen4exp MoE FFN block for one token hidden vector `xn`.
@@ -101,7 +103,7 @@ pub fn moe_block(
     if sh.len() != e { return Err(format!("shared down {} != {e}", sh.len())); }
     for i in 0..e { out[i] += shared_gate * sh[i]; }
 
-    Ok(MoeResult { output: out, routes, shared_gate })
+    Ok(MoeResult { output: out, routes, shared_gate, router_logits: logits })
 }
 
 #[cfg(test)]

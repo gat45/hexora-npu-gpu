@@ -1,4 +1,4 @@
-//! Rust inference engine for ToRc/Hexora. GGUF and HTP interoperability uses
+﻿//! Rust inference engine for ToRc/Hexora. GGUF and HTP interoperability uses
 //! published formats; historical adaptations and limits are recorded in docs/provenance-runtime.md.
 
 mod adaptive_q4;
@@ -11,6 +11,7 @@ pub mod experts;
 pub mod graph;
 pub mod gguf;
 pub mod infer;
+pub mod lookahead;
 pub mod mmap;
 pub mod moe;
 pub mod npu;
@@ -40,3 +41,5 @@ pub use ssm::{delta_rule_step, ssm_step, SsmState};
 pub use qwen4_model::{Qwen4Engine, Qwen4Model};
 pub use qweights::WeightStore;
 pub use tokenizer::Tokenizer;
+
+
