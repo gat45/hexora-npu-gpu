@@ -196,6 +196,7 @@ def main() -> int:
     ap.add_argument("--contention", type=float, default=0.2)
     ap.add_argument("--overlap", type=float, default=0.5)
     ap.add_argument("--timeout", type=float, default=20.0)
+    ap.add_argument("--pins-per-layer", type=int, default=4)
     args = ap.parse_args()
     groups, bad = load_trace(args.trace)
     layers = sorted({l for _, l in groups})
@@ -232,12 +233,27 @@ def main() -> int:
         for e in s:
             freq_all[(layer, e)] += 1
     budget_slots = max(0, args.budget_bytes // args.expert_bytes)
-    report["static_pin"] = [list(k) for k, _ in freq_all.most_common(budget_slots)]
+    per_layer: dict[int, list[int]] = defaultdict(list)
+    pinned: list[list[int]] = []
+    for (layer, e), _ in freq_all.most_common():
+        if len(pinned) >= budget_slots:
+            break
+        if len(per_layer[layer]) >= max(1, args.pins_per_layer):
+            continue
+        per_layer[layer].append(e)
+        pinned.append([layer, e])
+    report["static_pin"] = pinned
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=1), encoding="utf-8")
+    csv_path = args.out.with_suffix(".csv")
+    with csv_path.open("w", encoding="ascii", newline="\n") as f:
+        f.write("layer,expert\n")
+        for layer, e in pinned:
+            f.write(f"{layer},{e}\n")
+    report["placement_csv"] = str(csv_path)
     print(json.dumps({"layers": len(layers), "milp": sol.get("status"),
-                      "static_pin": len(report["static_pin"]),
-                      "out": str(args.out)}))
+                      "static_pin": len(pinned),
+                      "placement_csv": str(csv_path), "out": str(args.out)}))
     return 0
 
 

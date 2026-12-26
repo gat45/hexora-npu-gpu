@@ -132,8 +132,7 @@ pub fn moe_block_pre(
         let mut gs = None;
         let fragment = std::env::var("HEXORA_MOE_FRAGMENT").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let overlap = crate::npu::env_flag("HEXORA_MOE_OVERLAP", true);
-        if !overlap && !(1..ids.len()).contains(&fragment) && crate::npu::env_flag("HEXORA_OPBATCH", true) {
+        if !(1..ids.len()).contains(&fragment) && crate::npu::env_flag("HEXORA_OPBATCH", true) {
             if let Some(h) = ws.dense_handle(&format!("{p}.ffn_down_shexp.weight")) {
                 if let Some((gr, sh)) = crate::npu::routed_group_shared(
                     &experts.path_str(), layer, layers as usize, &ids, experts.expert_stride(),

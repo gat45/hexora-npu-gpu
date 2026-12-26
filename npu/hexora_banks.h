@@ -1,12 +1,42 @@
 ﻿// One serialized transaction per routed layer. Rust holds LOCK until RPC returns.
 // The legacy pool supplies mappings, but never owns or evicts a live group.
 #define HX_ROUTES 8
+#define HX_HISTORY 128
 static uint64_t hx_version[HEX_FEXP_POOL], hx_serial;
 static uint64_t hx_read_bytes, hx_hits, hx_groups;
 static int hx_width, hx_item;
 static int hx_prefetch, hx_ahead;
 static int hx_async, hx_layers, hx_count;
 static int hx_direct;
+#define HX_MAX_PINS 8
+static int hx_pin_n[HX_HISTORY];
+static uint32_t hx_pin_e[HX_HISTORY][HX_MAX_PINS];
+static int hx_pin_loaded;
+static void hx_load_pins(void) {
+    if (hx_pin_loaded) return;
+    hx_pin_loaded = 1;
+    const char *f = getenv("HEXORA_PLACEMENT_FILE");
+    if (!f || !*f) return;
+    FILE *fp = fopen(f, "r");
+    if (!fp) return;
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        int layer = -1, exp = -1;
+        if (sscanf(line, " %d , %d", &layer, &exp) != 2) continue;
+        if (layer < 0 || layer >= HX_HISTORY || exp < 0 || hx_pin_n[layer] >= HX_MAX_PINS) continue;
+        int dup = 0;
+        for (int i = 0; i < hx_pin_n[layer]; i++) if (hx_pin_e[layer][i] == (uint32_t)exp) dup = 1;
+        if (!dup) hx_pin_e[layer][hx_pin_n[layer]++] = (uint32_t)exp;
+    }
+    fclose(fp);
+}
+static int hx_is_pinned(int layer, long long off, int bytes) {
+    if (layer < 0 || layer >= HX_HISTORY || bytes <= 0 || hx_pin_n[layer] == 0) return 0;
+    uint64_t e = (uint64_t)off / (uint64_t)bytes;
+    for (int i = 0; i < hx_pin_n[layer]; i++)
+        if (hx_pin_e[layer][i] == e) return 1;
+    return 0;
+}
 static int hx_pf_depth = 4;
 static int hx_pf_governor, hx_pf_gov_tokens;
 static uint64_t hx_pf_waste_bytes, hx_pf_needed_waits, hx_pf_priority_hits;
@@ -21,7 +51,6 @@ static uint32_t hx_uses[HEX_FEXP_POOL];
 static uint32_t hx_accesses;
 // Instrumentation of the host-side miss path.
 static uint64_t hx_t_map, hx_t_read, hx_t_flush, hx_n_miss;
-#define HX_HISTORY 128
 typedef struct {
     int fd_plus_one, n;
     unsigned issued, matched, misses, pause;
@@ -200,6 +229,7 @@ static int hx_plan(int bytes, int count) {
     }
     const char* gov=getenv("HEXORA_IO_GOVERNOR");
     hx_pf_governor = gov && !strcmp(gov,"1");
+    hx_load_pins();
     const char* dir=getenv("HEXORA_BANK_DIRECT");
     hx_direct=dir && !strcmp(dir,"1");
     hx_count=count;
@@ -409,6 +439,7 @@ static void hx_pf_schedule(int layer, int bytes) {
         for (int k = first; k < limit; k++) {
             FEnt* e = &g_fexp[k];
             if (e->busy) continue;
+            if (e->valid && hx_is_pinned(layer, e->off, e->bytes)) continue;
             int protected = 0;
             if (e->valid)
                 for (int t = 0; t < p->n; t++)
@@ -510,6 +541,33 @@ static int hx_dispatch_part(uint32_t* slots, uint64* versions, int count,
 #endif
     return (int)hexora_npu_routed_group(g_h, slots, count, versions, count,
                                         x, embd, y, embd * count, embd, ff);
+}
+
+static int hx_dispatch_shared(const DenseEnt* sde, const float* sh_x, int shared_cols,
+                              int shared_rows, float* sh_y) {
+    if (!sde || !sh_x || !sh_y) return -1;
+#ifndef HX_DSPQUEUE
+    (void)sde; (void)sh_x; (void)shared_cols; (void)shared_rows; (void)sh_y;
+    return -1;
+#else
+    if (dspqueue_enabled()) {
+        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)shared_rows * sizeof(float);
+        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)shared_cols * sizeof(float);
+        if (xneed > need) need = xneed;
+        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, sh_x, (size_t)shared_cols * sizeof(float));
+            uint8_t rsp[192];
+            if (dq_call(3u, (uint32_t)sde->dsp_slot, (uint32_t)shared_cols,
+                        (uint32_t)shared_rows, (uint32_t)sde->kind, (uint32_t)need, rsp) == 0) {
+                memcpy(sh_y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)shared_rows * sizeof(float));
+                return 0;
+            }
+        }
+    }
+    return (int)hexora_npu_dense_matvec(g_h, sde->dsp_slot, sh_x, sde->cols, sh_y,
+                                        sde->rows, (uint32_t)sde->rows, (uint32_t)sde->cols,
+                                        (uint32_t)sde->kind);
+#endif
 }
 
 static int hx_group_call(const char* path,int layer,int layers,const uint32_t* ids,
@@ -631,6 +689,14 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     uint32_t slots[HX_ROUTES];
     uint64 versions[HX_ROUTES];
     unsigned char pinned[HEX_FEXP_POOL]={0};
+    if (!hx_lfu) {
+        int pf = hx_width * layer / layers;
+        int pl = hx_width * (layer + 1) / layers;
+        for (int k = pf; k < pl; k++) {
+            FEnt* e = &g_fexp[k];
+            if (e->valid && hx_is_pinned(layer, e->off, e->bytes)) pinned[k] = 1;
+        }
+    }
     unsigned char pred_wait_flag[HX_ROUTES]={0};
     int pick[HX_ROUTES];
     // Reserve all hits before selecting any victims. Hint only known misses.
@@ -697,7 +763,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
     const char* ov_env = getenv("HEXORA_MOE_OVERLAP");
     int nh_pre = 0;
     for (int r = 0; r < count; r++) if (pick[r] >= 0) nh_pre++;
-    int overlap = (shared_handle < 0 && nh_pre > 0 && nh_pre < count &&
+    int overlap = (nh_pre > 0 && nh_pre < count &&
                    (!ov_env || !*ov_env || strcmp(ov_env,"0") != 0)) ? 1 : 0;
     int nh = 0, nm = 0, overlap_finished = 0;
     uint32_t hit_slots[HX_ROUTES], miss_slots[HX_ROUTES], miss_dsp[HX_ROUTES];
@@ -810,6 +876,10 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                     memcpy(y + (size_t)hit_pos[k] * embd, tmp + (size_t)k * embd,
                            (size_t)embd * sizeof(float));
         }
+        // Le down shared est independant du routage : il s'execute sur le DSP
+        // pendant que le thread lecteur charge encore les misses.
+        if (hit_rc == 0 && shared_handle >= 0)
+            hit_rc = hx_dispatch_shared(sde, sh_x, shared_cols, shared_rows, sh_y);
         if (!th_ok) {
             // Pas de thread : repli synchrone pour les misses.
             for (int k = 0; k < nm; k++) {

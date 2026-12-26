@@ -32,6 +32,7 @@ pub struct Qwen4Model {
     ple_state: Option<PleState>,
     transitions: Option<crate::cache::TransitionTable>,
     predictor: Option<crate::lookahead::Predictor>,
+    placement: Vec<Vec<u32>>,
     tokens: Vec<u32>,
     pos: usize,
     pub max_ctx: usize,
@@ -62,11 +63,24 @@ impl Qwen4Model {
                 || crate::npu::flag("HEXORA_PREDICT_ALWAYS")) {
             Some(crate::lookahead::Predictor::new(cfg.n_layer, cfg.n_expert))
         } else { None };
+        let mut placement = vec![Vec::new(); cfg.n_layer];
+        if let Ok(file) = std::env::var("HEXORA_PLACEMENT_FILE") {
+            if let Ok(txt) = std::fs::read_to_string(&file) {
+                for line in txt.lines() {
+                    let mut it = line.split(',');
+                    let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else { continue };
+                    let (Ok(l), Ok(e)) = (a.trim().parse::<usize>(), b.trim().parse::<u32>()) else { continue };
+                    if l < cfg.n_layer && (e as usize) < cfg.n_expert && !placement[l].contains(&e) {
+                        placement[l].push(e);
+                    }
+                }
+            }
+        }
         Ok(Self {
             ws, cfg, tokenizer,
             experts_dir: experts_dir.to_path_buf(),
             expert_layers: (0..0).map(|_| None).collect(),
-            layers, ple_state, transitions, predictor, tokens: Vec::new(), pos: 0, max_ctx,
+            layers, ple_state, transitions, predictor, placement, tokens: Vec::new(), pos: 0, max_ctx,
         })
     }
 
@@ -289,6 +303,15 @@ impl Qwen4Model {
         let pos = self.pos;
         let debug_pred = crate::npu::flag("HEXORA_PREDICT_DEBUG");
         let mut pending_pred: Vec<u32> = Vec::new();
+        if !self.placement.is_empty() && crate::npu::available() && crate::npu::group_requested() {
+            let stride = (self.cfg.n_embd / 32) * (self.cfg.expert_ff / 32) * 1728;
+            for l in 0..self.cfg.n_layer {
+                let ids = &self.placement[l];
+                if ids.is_empty() || ids.len() > 8 { continue; }
+                let path = self.experts_dir.join(format!("layer_{l:03}.bin"));
+                let _ = crate::npu::advise(&path.to_string_lossy(), l, self.cfg.n_layer, ids, stride);
+            }
+        }
         for l in 0..self.cfg.n_layer {
             let p = format!("blk.{l}");
             let _tp = std::time::Instant::now();
