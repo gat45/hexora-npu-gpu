@@ -64,7 +64,44 @@ pub fn delta_rule_step(
     if state.len() < dim * dim || q.len() < dim || k.len() < dim || v.len() < dim || o.len() < dim {
         return Err("delta_rule_step: buffer too small".into());
     }
-    for j in 0..dim {
+    let mut j = 0usize;
+    // Four independent rows at a time: every row keeps exactly the same f32
+    // operation order as the scalar loop, but the four chains hide the
+    // accumulator latency of the delta-rule recurrence.
+    while j + 4 <= dim {
+        let base = j * dim;
+        let (r0, rest) = state[base..].split_at_mut(dim);
+        let (r1, rest) = rest.split_at_mut(dim);
+        let (r2, rest) = rest.split_at_mut(dim);
+        let (r3, _) = rest.split_at_mut(dim);
+        let (mut sk0, mut sk1, mut sk2, mut sk3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for p in 0..dim {
+            let kp = k[p];
+            r0[p] *= alpha; sk0 += r0[p] * kp;
+            r1[p] *= alpha; sk1 += r1[p] * kp;
+            r2[p] *= alpha; sk2 += r2[p] * kp;
+            r3[p] *= alpha; sk3 += r3[p] * kp;
+        }
+        let d0 = (v[j] - sk0) * beta;
+        let d1 = (v[j + 1] - sk1) * beta;
+        let d2 = (v[j + 2] - sk2) * beta;
+        let d3 = (v[j + 3] - sk3) * beta;
+        let (mut so0, mut so1, mut so2, mut so3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for p in 0..dim {
+            let kp = k[p];
+            let qp = q[p];
+            r0[p] += d0 * kp; so0 += r0[p] * qp;
+            r1[p] += d1 * kp; so1 += r1[p] * qp;
+            r2[p] += d2 * kp; so2 += r2[p] * qp;
+            r3[p] += d3 * kp; so3 += r3[p] * qp;
+        }
+        o[j] = so0 * q_scale;
+        o[j + 1] = so1 * q_scale;
+        o[j + 2] = so2 * q_scale;
+        o[j + 3] = so3 * q_scale;
+        j += 4;
+    }
+    while j < dim {
         let row = &mut state[j * dim..(j + 1) * dim];
         let mut sk = 0.0f32;
         for p in 0..dim {
@@ -78,6 +115,7 @@ pub fn delta_rule_step(
             so += row[p] * q[p];
         }
         o[j] = so * q_scale;
+        j += 1;
     }
     Ok(())
 }
@@ -271,6 +309,32 @@ mod tests {
         delta_rule_step(&mut state, &q, &k, &v, 0.0, 0.0, 1.0, &mut o2, dim).unwrap();
         assert_eq!(o2, [0.0f32; 4]);
         assert!(state.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn delta_rule_four_row_block_matches_scalar_bits() {
+        let dim = 12usize;
+        let mut st_a: Vec<f32> = (0..dim * dim).map(|i| ((i * 7 % 31) as f32 - 15.0) * 0.013).collect();
+        let mut st_b = st_a.clone();
+        let q: Vec<f32> = (0..dim).map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.07).collect();
+        let k: Vec<f32> = (0..dim).map(|i| ((i * 3 % 19) as f32 - 9.0) * 0.05).collect();
+        let v: Vec<f32> = (0..dim).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.03).collect();
+        let mut oa = vec![0.0f32; dim];
+        let mut ob = vec![0.0f32; dim];
+        delta_rule_step(&mut st_a, &q, &k, &v, 0.73, 0.91, 0.37, &mut oa, dim).unwrap();
+        for j in 0..dim {
+            let row = &mut st_b[j * dim..(j + 1) * dim];
+            let mut sk = 0.0f32;
+            for p in 0..dim { row[p] *= 0.73; sk += row[p] * k[p]; }
+            let d = (v[j] - sk) * 0.91;
+            let mut so = 0.0f32;
+            for p in 0..dim { row[p] += d * k[p]; so += row[p] * q[p]; }
+            ob[j] = so * 0.37;
+        }
+        assert_eq!(oa.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   ob.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(st_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   st_b.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
     }
 
     #[test]
