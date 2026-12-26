@@ -1,10 +1,17 @@
-// One serialized transaction per routed layer. Rust holds LOCK until RPC returns.
+﻿// One serialized transaction per routed layer. Rust holds LOCK until RPC returns.
 // The legacy pool supplies mappings, but never owns or evicts a live group.
 #define HX_ROUTES 8
 static uint64_t hx_version[HEX_FEXP_POOL], hx_serial;
 static uint64_t hx_read_bytes, hx_hits, hx_groups;
 static int hx_width, hx_item;
 static int hx_prefetch, hx_ahead;
+// Optional decaying-LFU replacement: hot experts stay across layers instead
+// of each layer owning a small LRU slice of the cache.
+static int hx_lfu;
+static uint32_t hx_uses[HEX_FEXP_POOL];
+static uint32_t hx_accesses;
+// Instrumentation of the host-side miss path.
+static uint64_t hx_t_map, hx_t_read, hx_t_flush, hx_n_miss;
 #define HX_HISTORY 128
 typedef struct {
     int fd_plus_one, n;
@@ -101,7 +108,10 @@ static void hx_reset_plan(void) {
     hx_hits_ahead=hx_hints=hx_advice_errors=0;
     hx_width=hx_item=0;
     hx_read_bytes=hx_hits=hx_groups=0;
+    hx_accesses=0;
+    hx_t_map=hx_t_read=hx_t_flush=hx_n_miss=0;
     memset(hx_version,0,sizeof hx_version);
+    memset(hx_uses,0,sizeof hx_uses);
 }
 
 static int hx_plan(int bytes, int count) {
@@ -122,6 +132,8 @@ static int hx_plan(int bytes, int count) {
     const char* ahead=getenv("HEXORA_BANK_AHEAD");
     hx_ahead=ahead && !strcmp(ahead,"1");
     hx_prefetch=pf && !strcmp(pf,"1");
+    const char* pol=getenv("HEXORA_BANK_POLICY");
+    hx_lfu=pol && !strcmp(pol,"lfu");
     return 1;
 }
 
@@ -162,8 +174,12 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
         first=hx_width*layer/layers; limit=hx_width*(layer+1)/layers;
     }
     int candidates[HEX_FEXP_POOL],nc=0;
-    for (int j=first;j<limit;j++) candidates[nc++]=j;
-    for (int j=shared;j<hx_width;j++) candidates[nc++]=j;
+    if (hx_lfu) {
+        for (int j=0;j<hx_width;j++) candidates[nc++]=j;
+    } else {
+        for (int j=first;j<limit;j++) candidates[nc++]=j;
+        for (int j=shared;j<hx_width;j++) candidates[nc++]=j;
+    }
     int fd=open(path,O_RDONLY);
     if (fd<0) return -3;
     struct stat before,after;
@@ -184,7 +200,9 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
             FEnt* e=&g_fexp[i];
             if (e->valid && e->off==(long long)off && e->bytes==bytes &&
                 hx_version[i] && same_file(&before,&e->identity)) {
-                pick[r]=i; pinned[i]=1; ++hx_hits; break;
+                pick[r]=i; pinned[i]=1; ++hx_hits;
+                if (hx_uses[i] < 0x3fffffffu) ++hx_uses[i];
+                break;
             }
         }
         if (pick[r]<0) {
@@ -211,32 +229,61 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
     for (int r=0;r<count;r++) {
         int i=pick[r];
         if (i<0) {
-            for (int k=0;k<nc;k++) {
-                int j=candidates[k];
-                if (k==limit-first && i>=0) break;
-                if (pinned[j]) continue;
-                if (!g_fexp[j].valid) { i=j; break; }
-                if (i<0 || g_fexp[j].stamp<g_fexp[i].stamp) i=j;
+            if (hx_lfu) {
+                for (int k=0;k<nc;k++) {
+                    int j=candidates[k];
+                    if (pinned[j]) continue;
+                    if (!g_fexp[j].valid) { i=j; break; }
+                    if (i<0 || hx_uses[j]<hx_uses[i] ||
+                        (hx_uses[j]==hx_uses[i] && g_fexp[j].stamp<g_fexp[i].stamp)) i=j;
+                }
+            } else {
+                for (int k=0;k<nc;k++) {
+                    int j=candidates[k];
+                    if (k==limit-first && i>=0) break;
+                    if (pinned[j]) continue;
+                    if (!g_fexp[j].valid) { i=j; break; }
+                    if (i<0 || g_fexp[j].stamp<g_fexp[i].stamp) i=j;
+                }
             }
             if (i<0) goto done;
             pinned[i]=1;
             FEnt* e=&g_fexp[i];
             e->valid=0;
-            if (!hx_map_entry(e,bytes)) goto done;
+            hx_uses[i]=1;
+            uint64_t t0 = dq_now_ns();
+            // A slot keeps its rpcmem buffer and DSP mapping for the whole
+            // run; an eviction only rewrites the bytes in place and flushes.
+            if (e->used != 1) {
+                e->valid = 0;
+                if (!hx_map_entry(e, bytes)) goto done;
+            }
+            uint8_t* dst = (uint8_t*)e->base;
+            uint64_t t1 = dq_now_ns();
             off_t offset=(off_t)((uint64_t)ids[r]*bytes);
             int have=0;
             while (have<bytes) {
-                ssize_t got=pread(fd,(char*)e->base+have,bytes-have,offset+have);
+                ssize_t got=pread(fd,(char*)dst+have,bytes-have,offset+have);
                 if (got<0 && errno==EINTR) continue;
                 if (got<=0) goto done;
                 have+=(int)got; hx_read_bytes+=(uint64_t)got;
             }
-            dense_flush_range(e->base,bytes);
+            uint64_t t2 = dq_now_ns();
+            dense_flush_range(dst,bytes);
+            uint64_t t3 = dq_now_ns();
+            hx_t_map += t1 - t0; hx_t_read += t2 - t1; hx_t_flush += t3 - t2; hx_n_miss++;
             e->identity=before; e->off=offset; e->bytes=bytes;
             hx_version[i]=++hx_serial; e->valid=1;
         }
         g_fexp[i].stamp=++g_fexp_clock;
         slots[r]=g_fexp[i].dsp_slot; versions[r]=hx_version[i];
+    }
+    if (hx_lfu) {
+        hx_accesses += (uint32_t)count;
+        if (hx_accesses >= 8192u) {
+            hx_accesses = 0;
+            for (int j=0;j<hx_width;j++) hx_uses[j] >>= 1;
+        }
     }
     if (fstat(fd,&after) || !same_file(&before,&after)) goto done;
     hx_predict(layer,layers,bytes);
@@ -264,6 +311,10 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
     }
     if (fexp_profile && layer==layers-1)
+        fprintf(stderr,"HEXORA_BANK_MISS map_ms=%llu read_ms=%llu flush_ms=%llu misses=%llu\n",
+            (unsigned long long)(hx_t_map/1000000ull),(unsigned long long)(hx_t_read/1000000ull),
+            (unsigned long long)(hx_t_flush/1000000ull),(unsigned long long)hx_n_miss);
+    if (fexp_profile && layer==layers-1)
         fprintf(stderr,"HEXORA_BANK groups=%llu hits=%llu bytes=%llu banks=%d capacity=%d keep=%d hints=%llu predicted_misses=%llu advice_errors=%llu pred_issued=%llu pred_matched=%llu pred_useful=%llu pred_errors=%llu\n",
             (unsigned long long)hx_groups,(unsigned long long)hx_hits,
             (unsigned long long)hx_read_bytes,banks,hx_width,keep,(unsigned long long)hx_hints,(unsigned long long)hx_hits_ahead,(unsigned long long)hx_advice_errors,
@@ -273,3 +324,4 @@ done:
     if (rc) for (int i=0;i<nc;i++) g_fexp[candidates[i]].valid=0;
     return rc;
 }
+

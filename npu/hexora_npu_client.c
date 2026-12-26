@@ -238,6 +238,7 @@ typedef struct {
 } DenseEnt;
 
 static DenseEnt g_dense[HEX_DENSE_MAX];
+static uint64_t g_dense_bytes;
 
 static void dense_flush_range(void* p, size_t n) {
     uintptr_t a = (uintptr_t)p & ~(uintptr_t)63u;
@@ -408,7 +409,7 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     uint64_t alloc = (bytes + 128u + 4095u) & ~(uint64_t)4095u;
     if (alloc < bytes || alloc > (uint64_t)SIZE_MAX - 4096u) return -110;
     void* base = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, (size_t)alloc);
-    if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed\n", (unsigned long long)alloc); return -105; }
+    if (!base) { fprintf(stderr, "HEXORA_DENSE: rpcmem_alloc2(%llu) failed (live=%llu)\n", (unsigned long long)alloc, (unsigned long long)g_dense_bytes); return -105; }
     memset(base, 0, (size_t)alloc);
     if (kind == 3) {
         const float* s = (const float*)src;
@@ -428,7 +429,7 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     int fd = rpcmem_to_fd(base);
     if (fd < 0) { fprintf(stderr, "HEXORA_DENSE: rpcmem_to_fd failed\n"); rpcmem_free(base); return -107; }
     int mrc = fastrpc_mmap(g_domain, fd, base, 0, (size_t)alloc, FASTRPC_MAP_FD_DELAYED);
-    if (mrc != 0) { fprintf(stderr, "HEXORA_DENSE: fastrpc_mmap rc=%d fd=%d size=%llu\n", mrc, fd, (unsigned long long)alloc); rpcmem_free(base); return -109; }
+    if (mrc != 0) { fprintf(stderr, "HEXORA_DENSE: fastrpc_mmap rc=%d fd=%d size=%llu live=%llu\n", mrc, fd, (unsigned long long)alloc, (unsigned long long)g_dense_bytes); rpcmem_free(base); return -109; }
     dense_flush_range(base, (size_t)alloc);
     uint32_t slot = 0;
     int rc = (int)hexora_npu_dense_map(g_h, fd, alloc, &slot);
@@ -444,6 +445,7 @@ int hexora_client_dense_register(int ty, int rows, int cols, const void* src, in
     DenseEnt* e = &g_dense[free_idx];
     e->base = base; e->fd = fd; e->size = alloc; e->dsp_slot = slot;
     e->rows = rows; e->cols = cols; e->kind = kind; e->used = 1;
+    g_dense_bytes += alloc;
     return free_idx;
 }
 
@@ -531,8 +533,8 @@ int hexora_client_dense_count(void) {
 // dense_ffn576. Falls back to buffered pread if O_DIRECT is refused.
 // ---------------------------------------------------------------------------
 // Unified DSP map budget: 512 dense slots (0..511) + 511 expert slots +
-// 1 compact staging (512..1023), matching HEXORA_NDENSE_MAP=1024.
-#define HEX_FEXP_POOL 447
+// 1 compact staging, matching HEXORA_NDENSE_MAP=4096.
+#define HEX_FEXP_POOL 3519
 typedef struct {
     void* base;
     int fd;
@@ -787,6 +789,8 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif
+
+
 
 
 

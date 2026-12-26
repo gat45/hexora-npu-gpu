@@ -13,7 +13,7 @@
 #include <qurt_hvx.h>
 #include <math.h>
 
-#define HEXORA_NDENSE_MAP 1024
+#define HEXORA_NDENSE_MAP 4096
 // Unified budget: 512 dense-tensor slots [0,512), 511 expert slots and
 // 1 compact staging slot [512,1024). Host client mirrors these limits.
 #define HEXORA_DENSE_SLOTS 576
@@ -832,5 +832,6 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
 
 
