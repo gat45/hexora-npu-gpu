@@ -50,6 +50,12 @@ fn report_npu(require: bool) {
     let (calls, fails, fallbacks) = moteur::npu::stats();
     let (regs, dense, dense_fails) = moteur::npu::dense_stats();
     println!("QWEN4_NPU calls={calls} fails={fails} fallbacks={fallbacks} dense_regs={regs} dense_calls={dense} dense_fails={dense_fails}");
+    let (batches,dma,bad,protected)=moteur::npu::batch_stats();
+    println!("QWEN4_DENSE batches={batches} dma={dma} errors={bad} sensitive_cpu={protected}");
+    if require && moteur::npu::flag("HEXORA_DENSE_BATCH") &&
+       (bad!=0 || batches==0 || (moteur::npu::flag("HEXORA_DMA") && dma!=batches)) {
+        eprintln!("Requested dense execution incomplete");std::process::exit(1);
+    }
     let (groups,errors)=moteur::npu::group_stats();
     println!("QWEN4_BANK groups={groups} errors={errors}");
     if require && moteur::npu::group_requested() && (groups==0 || errors!=0) {
@@ -123,6 +129,8 @@ fn main() {
         if ids.is_empty() { eprintln!("QWEN4_EMPTY_PROMPT"); std::process::exit(1); }
         println!("QWEN4_PROMPT_IDS {:?}", ids);
         if ids.len().saturating_add(max_new) > ctx { eprintln!("prompt + generation exceeds --ctx"); std::process::exit(1); }
+        let audit=logits_dir.is_some() || ["HEXORA_BATCH_CHECK","HEXORA_NPU_DENSE_CHECK","HEXORA_NPU_EXPERT_CHECK","HEXORA_PROF"].iter().any(|k|moteur::npu::flag(k)) || std::env::var_os("HEXORA_EXPERT_TRACE").is_some();
+        println!("HX_MODE audit={audit} batch={} dma={} vocab={} temperature={temperature} max_new={max_new}",moteur::npu::flag("HEXORA_DENSE_BATCH"),moteur::npu::flag("HEXORA_DMA"),m.cfg.n_vocab);
         let tp = Instant::now();
         let mut logits = Vec::new();
         for &id in &ids {
@@ -138,6 +146,7 @@ fn main() {
         let mut out_ids = Vec::new();
         let mut seed = 42u64;
         for step in 0..max_new {
+            if logits.len()!=m.cfg.n_vocab || !logits.iter().all(|v|v.is_finite()) {eprintln!("invalid logits step={step}");std::process::exit(1);}
             let hash = logits.iter().fold(0xcbf29ce484222325u64, |h,v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3));
             println!("QWEN4_LOGITS step={step} hash={hash:016x} finite={}", logits.iter().all(|v| v.is_finite()));
             if let Some(dir) = &logits_dir {

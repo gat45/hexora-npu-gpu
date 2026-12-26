@@ -538,3 +538,24 @@ int hexora_client_expert_file_ffn(const char* path, long long off, int bytes,
 #ifdef HX_GROUP_RPC
 #include "hexora_banks.h"
 #endif
+
+#ifdef HX_DENSE_BATCH
+int hexora_client_dense_batch(const int* handles,int count,const float* x,int cols,
+                              float* y,int len,int dma) {
+    if (!g_h || !handles || !x || !y || count<2 || count>8 || cols<=0 || len<=0) return -1;
+    uint32 plan[24];
+    int left=len;
+    for (int i=0;i<count;i++) {
+        int h=handles[i];
+        if (h<0 || h>=HEX_DENSE_MAX) return -2;
+        const DenseEnt* e=&g_dense[h];
+        if (!e->used || e->cols!=cols || e->rows<=0 || e->rows>left) return -3;
+        plan[3*i]=e->dsp_slot;
+        plan[3*i+1]=e->rows;
+        plan[3*i+2]=e->kind;
+        left-=e->rows;
+    }
+    if (left) return -4;
+    return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
+}
+#endif

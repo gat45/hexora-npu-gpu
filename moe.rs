@@ -86,8 +86,10 @@ pub fn moe_block(
     let mut dot = 0.0f64;
     for i in 0..e { dot += sh_gate_w[i] as f64 * xn[i] as f64; }
     let shared_gate = sigmoid(dot as f32);
-    let gate = ws.matvec(&format!("{p}.ffn_gate_shexp.weight"), xn)?;
-    let up = ws.matvec(&format!("{p}.ffn_up_shexp.weight"), xn)?;
+    let [gate, up] = ws.projections([
+        format!("{p}.ffn_gate_shexp.weight"),
+        format!("{p}.ffn_up_shexp.weight"),
+    ],xn)?;
     // The shared expert FFN width is its own tensor width (shared_ff), not necessarily expert_ff.
     let shared_ff = gate.len();
     if shared_ff == 0 || up.len() != shared_ff {

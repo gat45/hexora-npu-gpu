@@ -292,6 +292,7 @@ fn main() {
                 continue;
             }
             let max_tokens=max_tokens.min(ctx-ids.len());
+            let start_dense=moteur::npu::batch_stats();
             let prior=moteur::npu::group_stats();
             let prior_fallbacks=moteur::npu::stats().2;
             model.reset();
@@ -341,9 +342,11 @@ fn main() {
                 if let Some(e) = decode_failed {
                     let msg = format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", json_escape(&e));
                     let _ = stream.write_all(msg.as_bytes());
+                    continue;
                 }
+                let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
                 let done = format!(
-                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n",
                     json_escape(&model_id)
                 );
                 let _ = stream.write_all(done.as_bytes());
@@ -370,12 +373,18 @@ fn main() {
             let text = model.tokenizer.decode(&out_ids);
             let ms = t0.elapsed().as_millis();
             println!("CHAT_OK prompt_tokens={} out_tokens={} ms={ms}", ids.len(), out_ids.len());
+            let end_dense=moteur::npu::batch_stats();
+            let batches=end_dense.0-start_dense.0;
+            let dma=end_dense.1-start_dense.1;
+            let bad=end_dense.2-start_dense.2;
+            let protected=end_dense.3-start_dense.3;
+            let finish=if out_ids.len()==max_tokens {"length"} else {"stop"};
             let now=moteur::npu::group_stats();
             let groups=now.0-prior.0;
             let errors=now.1-prior.1;
             let fallbacks=moteur::npu::stats().2-prior_fallbacks;
             let resp = format!(
-                "{{\"hexora\":{{\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                "{{\"hexora\":{{\"dense_batches\":{batches},\"dma_batches\":{dma},\"dense_errors\":{bad},\"sensitive_cpu\":{protected},\"groups\":{groups},\"group_errors\":{errors},\"expert_fallbacks\":{fallbacks},\"elapsed_ms\":{ms}}},\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 json_escape(&model_id), json_escape(&text), ids.len(), out_ids.len(), ids.len() + out_ids.len()
             );
             send(&mut stream, "200 OK", &resp);

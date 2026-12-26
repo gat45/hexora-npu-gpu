@@ -18,4 +18,5 @@ interface hexora_npu : remote_handle64 {
    AEEResult dense_ffn(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
    AEEResult dense_ffn576(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
    AEEResult routed_group(in sequence<uint32> slots, in sequence<uint64> versions, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
+   AEEResult dense_batch(in sequence<uint32> plan, in sequence<float> x, rout sequence<float> results, in uint32 dma);
 };

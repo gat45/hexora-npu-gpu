@@ -212,6 +212,7 @@ impl Qwen4Model {
         let logits = self.ws.matvec("output.weight", &cur)?;
         t_head += _th.elapsed();
         if prof {
+            eprintln!("HX_PHASE pos={pos} emb={} ple={} hc1={} core={} hc2={} moe={} head={}",t_emb.as_micros(),t_ple.as_micros(),t_hc1.as_micros(),t_core.as_micros(),t_hc2.as_micros(),t_moe.as_micros(),t_head.as_micros());
             eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
                 t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
                 t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
