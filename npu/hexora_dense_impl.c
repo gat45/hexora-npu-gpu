@@ -457,9 +457,10 @@ static void dense_matvec_f32_seq(const float* __restrict W, const float* __restr
         y[r] = sum;
     }
 }
-static void dense_matvec_f32_hvx(const float* __restrict Wt, const float* __restrict x,
-                                 float* __restrict y, uint32 rows, uint32 cols) {
-    for (uint32 rb = 0; rb < rows; rb += 32u) {
+static void dense_matvec_f32_range(const float* __restrict Wt, const float* __restrict x,
+                                   float* __restrict y, uint32 rows, uint32 cols,
+                                   uint32 b0, uint32 b1) {
+    for (uint32 rb = b0; rb < b1; rb += 32u) {
         HVX_Vector acc = Q6_V_vzero();
         for (uint32 c = 0; c < cols; ++c) {
             HVX_Vector wv = *(const HVX_Vector*)(Wt + (size_t)c * rows + rb);
@@ -472,7 +473,42 @@ static void dense_matvec_f32_hvx(const float* __restrict Wt, const float* __rest
         *(HVX_Vector*)(y + rb) = acc;
     }
 }
+static void dense_matvec_f32_hvx(const float* __restrict Wt, const float* __restrict x,
+                                 float* __restrict y, uint32 rows, uint32 cols) {
+    dense_matvec_f32_range(Wt, x, y, rows, cols, 0u, rows & ~31u);
+    if (rows & 31u) {
+        for (uint32 r = rows & ~31u; r < rows; ++r) {
+            const float* row = Wt + (size_t)r * cols;
+            float sum = 0.0f;
+            for (uint32 c = 0; c < cols; ++c) sum = sum + row[c] * x[c];
+            y[r] = sum;
+        }
+    }
+}
+typedef struct { const float* Wt; const float* x; float* y; uint32 rows, cols; } F32Par;
+static void f32_job(void* a, unsigned tid, unsigned n) {
+    F32Par* p = (F32Par*)a;
+    uint32 blocks = p->rows >> 5;
+    uint32 b0 = (uint32)((uint64_t)blocks * tid / n) << 5;
+    uint32 b1 = (uint32)((uint64_t)blocks * (tid + 1) / n) << 5;
+    if (b0 < b1) dense_matvec_f32_range(p->Wt, p->x, p->y, p->rows, p->cols, b0, b1);
+}
+static int dense_matvec_f32_any(const float* W, const float* x, float* y, uint32 rows, uint32 cols) {
+    if (!rows || !cols) return 0;
+    if ((rows & 31u) == 0u) {
+        if ((uint64_t)rows * cols >= 262144u) {
+            F32Par p = {W, x, y, rows, cols};
+            hex_pool_run(f32_job, &p, 4u);
+        } else {
+            dense_matvec_f32_range(W, x, y, rows, cols, 0u, rows);
+        }
+    } else {
+        dense_matvec_f32_seq(W, x, y, rows, cols);
+    }
+    return 1;
+}
 #pragma clang fp contract(on)
+#include "hexora_dense_batch.h"
 
 AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, const float* x, int xLen,
                                                float* y, int yLen, uint32 rows, uint32 cols, uint32 kind) {
@@ -484,20 +520,28 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_matvec)(remote_handle64 h, uint32 slot, c
     if (kind == 3) {
         required = (uint64_t)rows * (uint64_t)cols * 4u;
         if (required > g_dense_sz[slot]) return AEE_EBADPARM;
-        if ((rows & 31u) == 0u)
-            dense_matvec_f32_hvx((const float*)g_dense_va[slot], x, y, rows, cols);
-        else
-            dense_matvec_f32_seq((const float*)g_dense_va[slot], x, y, rows, cols);
-        return AEE_SUCCESS;
+        return dense_matvec_f32_any((const float*)g_dense_va[slot], x, y, rows, cols)
+            ? AEE_SUCCESS : AEE_EFAILED;
     }
     if (!hx_tile_bytes(rows, cols, kind == 2 ? 1152u : 640u, 1, &required) ||
         required > g_dense_sz[slot]) return AEE_EBADPARM;
     const uint8_t* W = g_dense_va[slot];
+    if (kind > 2) return AEE_EBADPARM;
+    Q8XBlock* q = prepare_x(x, cols);
+    if (!q) return AEE_EFAILED;
     int ok = 0;
-    if (kind == 0) ok = dense_matvec_q4_hvx(W, x, y, rows, cols, 0, 1);
-    else if (kind == 1) ok = dense_matvec_q4_hvx(W, x, y, rows, cols, 8, 0);
-    else if (kind == 2) ok = dense_matvec_q6k_hvx(W, x, y, rows, cols);
-    else return AEE_EBADPARM;
+    if ((uint64_t)rows * cols >= 262144u) {
+        // Large matvecs stream weight tiles into VTCM with a DMA double
+        // buffer (same path as dense_batch), which avoids DDR latency on
+        // every HVX load. Small products use the direct path.
+        if (hx_vt_init() >= 1) {
+            ok = hx_stream(&g_hx_vt[0], W, q, y, rows, cols, kind);
+        }
+    }
+    if (!ok) {
+        ok = run_prepared(W, NULL, q, y, NULL, rows, cols, kind == 2, kind == 1 ? 8 : 0, kind == 0);
+    }
+    free(q);
     return ok ? AEE_SUCCESS : AEE_EFAILED;
 }
 
@@ -643,7 +687,7 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
 #endif
 
 #ifdef HX_DENSE_BATCH
-#include "hexora_dense_batch.h"
+// hexora_dense_batch.h is included above, before hexora_npu_dense_matvec.
 #endif
 
 // ---- DSP dspqueue worker (opbatch transport; original Hexora design) ----
@@ -767,6 +811,22 @@ static void hex_queue_worker(void* arg) {
                             }
                         }
                     }
+                } else if (op == 9u) { // math probe: n floats -> 4 outputs each
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    if (a >= 1u && a <= 4096u &&
+                        (uint64_t)yoff + (uint64_t)a * 16u <= buf.size &&
+                        (uint64_t)xoff + (uint64_t)a * 4u <= yoff) {
+                        const float* in = (const float*)(bp + xoff);
+                        float* out = (float*)(bp + yoff);
+                        for (uint32_t i = 0; i < a; ++i) {
+                            float x = in[i];
+                            out[4u * i + 0u] = expf(x);
+                            out[4u * i + 1u] = (x > 0.0f) ? logf(x) : 0.0f;
+                            out[4u * i + 2u] = 1.0f / (1.0f + expf(-x));
+                            out[4u * i + 3u] = x / (1.0f + expf(-x));
+                        }
+                        status = 1u;
+                    }
                 }
             }
             uint64_t usecs = 0;
@@ -832,6 +892,8 @@ AEEResult __QAIC_IMPL(hexora_npu_queue_status)(remote_handle64 h, uint32* msgs, 
     *run = (uint32)g_hxq_run;
     return AEE_SUCCESS;
 }
+
+
 
 
 

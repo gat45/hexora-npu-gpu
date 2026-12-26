@@ -133,7 +133,8 @@ mod imp {
     type BatchFn=unsafe extern "C" fn(*const i32,i32,*const f32,i32,*mut f32,i32,i32)->i32;
     type AdviseFn=unsafe extern "C" fn(*const c_char,c_int,c_int,*const u32,c_int,c_int)->c_int;
     type HcMixFn=unsafe extern "C" fn(c_int,c_int,*const f32,c_int,c_int,*mut f32)->c_int;
-    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn> }
+    type MathProbeFn=unsafe extern "C" fn(*const f32,c_int,*mut f32)->c_int;
+    struct Client { open: OpenFn, batch: Option<BatchFn>, group: Option<GroupFn>, ffn: FfnFn, close: CloseFn, dense_reg: Option<DenseRegFn>, dense_rel: Option<DenseRelFn>, dense_mv: Option<DenseMvFn>, exp_file: Option<ExpFileFn>, advise: Option<AdviseFn>, hc_mix: Option<HcMixFn>, math_probe: Option<MathProbeFn> }
     unsafe impl Send for Client {}
     unsafe impl Sync for Client {}
 
@@ -172,7 +173,7 @@ mod imp {
             }
             eprintln!("HEXORA_NPU: backend Hexagon pret (skeleton unsigned PD, tiled Q4_0 FFN)");
             OPENED.store(true, Ordering::Release);
-            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0") })
+            Some(Client { open, batch:sym(h,b"hexora_client_dense_batch\0"), group: sym(h,b"hexora_client_group\0"), ffn, close, dense_reg, dense_rel:sym(h,b"hexora_client_dense_release\0"), dense_mv, exp_file, advise:sym(h,b"hexora_client_advise\0"), hc_mix:sym(h,b"hexora_client_hc_mix\0"), math_probe:sym(h,b"hexora_client_math_probe\0") })
         }).as_ref()
     }
 
@@ -234,6 +235,17 @@ mod imp {
         if xn.len()!=dm*hc || mix.len()!=dm || dm==0 || hc==0 { return false; }
         let _g=match LOCK.lock() { Ok(g)=>g, Err(_)=>return false };
         unsafe { f(down as c_int, up as c_int, xn.as_ptr(), dm as c_int, hc as c_int, mix.as_mut_ptr()) == 0 }
+    }
+
+    pub fn math_probe(inp: &[f32]) -> Option<Vec<f32>> {
+        let c = ensure_open()?;
+        let f = c.math_probe?;
+        if inp.is_empty() || inp.len() > 4096 { return None; }
+        let mut out = vec![0.0f32; inp.len() * 4];
+        let _g = LOCK.lock().ok()?;
+        let rc = unsafe { f(inp.as_ptr(), inp.len() as c_int, out.as_mut_ptr()) };
+        if rc != 0 { return None; }
+        Some(out)
     }
 
     pub fn available() -> bool {
@@ -359,6 +371,7 @@ mod imp {
     }
     pub fn dense_release(_: i32) {}
     pub fn hc_mix(_:i32,_:i32,_:&[f32],_:usize,_:usize,_:&mut [f32])->bool { false }
+    pub fn math_probe(_: &[f32]) -> Option<Vec<f32>> { None }
     pub fn dense_register(_ty: u32, _rows: usize, _cols: usize, _src: &[u8]) -> Result<i32, String> {
         Err("NPU backend uniquement sur Android".into())
     }
@@ -372,7 +385,7 @@ mod imp {
     pub fn shutdown() {}
 }
 
-pub use imp::{available, shutdown, dense_release, hc_mix, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file};
+pub use imp::{available, shutdown, dense_release, hc_mix, tiled_ffn, dense_register, dense_matvec, tiled_ffn_file, math_probe};
 
 pub fn routed_group(path:&str, layer:usize, layers:usize, ids:&[u32], stride:usize, x:&[f32], ff:usize) -> Option<Vec<f32>> {
     let v=imp::group(path,layer,layers,ids,stride,x,ff);

@@ -37,3 +37,6 @@ path = "src/bin/q4_tiled_ref.rs"
 name = "qsa_long_probe"
 path = "src/bin/qsa_long_probe.rs"
 
+[[bin]]
+name = "dsp_math"
+path = "src/bin/dsp_math.rs"

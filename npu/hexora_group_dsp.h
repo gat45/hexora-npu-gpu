@@ -28,9 +28,36 @@ AEEResult __QAIC_IMPL(hexora_npu_routed_group)(remote_handle64 h,
     if (!q || !tmp) { free(q); free(tmp); return AEE_EFAILED; }
     float* up=tmp+ff;
     size_t span=(size_t)(required/3);
+    // Copy the whole expert (3 matrices) into VTCM once, then run gate/up
+    // and down from VTCM instead of loading every weight vector from DDR.
+    // Falls back to direct mapped reads if VTCM is unavailable.
+    HxTransfer* ta = &g_hx_vt[0];
+    HxTransfer* tb = &g_hx_vt[1];
+    int vtcm = 0;
+    if (required <= 2u*HX_HALF_BYTES) {
+        int have = hx_vt_init();
+        if (have >= 1) vtcm = 1;
+        if (have >= 2) vtcm = 2;
+    }
+    if (vtcm >= 1) hx_start(ta, ta->mem, g_dense_va[slots[0]], (unsigned)required);
     int ok=1;
     for (int i=0;i<n && ok;i++) {
         const uint8_t* w=g_dense_va[slots[i]];
+        if (vtcm == 2) {
+            HxTransfer* cur = (i & 1) ? tb : ta;
+            if (!hx_wait(cur)) { vtcm = 0; }
+            else {
+                w = cur->mem;
+                if (i + 1 < n) {
+                    HxTransfer* nxt = ((i + 1) & 1) ? tb : ta;
+                    hx_start(nxt, nxt->mem, g_dense_va[slots[i+1]], (unsigned)required);
+                }
+            }
+        } else if (vtcm == 1) {
+            if (i > 0) hx_start(ta, ta->mem, w, (unsigned)required);
+            if (!hx_wait(ta)) vtcm = 0;
+            else w = ta->mem;
+        }
         ok=run_prepared(w,w+span,q,tmp,up,ff,embd,2,8,0);
         if (!ok) break;
         for (uint32 j=0;j<ff;j++) tmp[j]=silu_f32(tmp[j])*up[j];

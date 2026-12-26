@@ -24,6 +24,21 @@ static int hx_open(HxTransfer* t,unsigned bytes) {
     return 1;
 }
 static void hx_close(HxTransfer* t){ HAP_compute_res_release(t->lease); }
+#define HX_HALF_BYTES (1024u*1024u)
+// One persistent VTCM arena shared by every sequential DSP operation:
+// two 2 MiB buffers. dense_batch / dense_matvec stream in the first one
+// (split as 2 x 1 MiB), routed_group ping-pongs whole experts in both.
+static HxTransfer g_hx_vt[2];
+static int g_hx_vtn = -1;
+static int hx_vt_init(void) {
+    if (g_hx_vtn >= 0) return g_hx_vtn;
+    g_hx_vtn = 0;
+    if (hx_open(&g_hx_vt[0], 2u*HX_HALF_BYTES)) {
+        g_hx_vtn = 1;
+        if (hx_open(&g_hx_vt[1], 2u*HX_HALF_BYTES)) g_hx_vtn = 2;
+    }
+    return g_hx_vtn;
+}
 static void hx_start(HxTransfer* t,uint8_t* dst,const uint8_t* src,unsigned size) {
     t->desc[0]=0;
     t->desc[1]=0x30000000u | size;
@@ -40,7 +55,6 @@ static int hx_wait(HxTransfer* t) {
     return (t->desc[1] >> 31) != 0;
 }
 #endif
-#define HX_HALF_BYTES (1024u*1024u)
 static int hx_project(const uint8_t* w,const Q8XBlock* q,float* y,
                       uint32 rows,uint32 cols,uint32 kind) {
     return run_prepared(w,NULL,q,y,NULL,rows,cols,kind==2,kind==1?8:0,kind==0);
@@ -90,22 +104,18 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_batch)(remote_handle64 h,const uint32* pl
     if (left) return AEE_EBADPARM;
     Q8XBlock* q=prepare_x(x,cols);
     if (!q) return AEE_EFAILED;
-    HxTransfer t={0};
-    if (dma && !hx_open(&t,2*HX_HALF_BYTES)) {free(q);return AEE_EFAILED;}
+    HxTransfer* t = (dma && hx_vt_init() >= 1) ? &g_hx_vt[0] : NULL;
     int ok=1;
     for (int j=0;j<words && ok;j+=3) {
         const uint8_t* w=g_dense_va[plan[j]];
         uint32 r=plan[j+1],k=plan[j+2];
         if (k==3) {
-            if ((r&31u)==0u) dense_matvec_f32_hvx((const float*)w,x,results,r,cols);
-            else dense_matvec_f32_seq((const float*)w,x,results,r,cols);
-            ok=1;
+            ok=dense_matvec_f32_any((const float*)w,x,results,r,cols);
         } else {
-            ok=dma?hx_stream(&t,w,q,results,r,cols,k):hx_project(w,q,results,r,cols,k);
+            ok=t?hx_stream(t,w,q,results,r,cols,k):hx_project(w,q,results,r,cols,k);
         }
         results+=r;
     }
-    if (dma) hx_close(&t);
     free(q);
     return ok?AEE_SUCCESS:AEE_EFAILED;
 }
