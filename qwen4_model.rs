@@ -116,6 +116,21 @@ impl Qwen4Model {
             for i in 0..dm { xn[off + i] = res[off + i] * inv * norm[off + i]; }
         }
         let inv_hc = 1.0f32 / hc as f32;
+        let inj = match inject_name {
+            Some(name) => self.ws.matvec(name, &xn)?,
+            None => vec![0.0f32; hc],
+        };
+        if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
+        if crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_HC_FUSE") && dm <= 2048 && hc <= 4 {
+            let down = format!("{prefix}_down.weight");
+            let up = format!("{prefix}_up.weight");
+            if let (Some(dh), Some(uh)) = (self.ws.dense_handle(&down), self.ws.dense_handle(&up)) {
+                let mut mix = vec![0.0f32; dm];
+                if crate::npu::hc_mix(dh, uh, &xn, dm, hc, &mut mix) {
+                    return Ok((mix, inj));
+                }
+            }
+        }
         let mut lo = self.ws.matvec(&format!("{prefix}_down.weight"), &xn)?;
         for v in lo.iter_mut() { let x = *v * inv_hc; *v = silu(x); }
         let g = self.ws.matvec(&format!("{prefix}_up.weight"), &lo)?;
@@ -128,11 +143,6 @@ impl Qwen4Model {
             }
             mix[c] = acc * inv_hc;
         }
-        let inj = match inject_name {
-            Some(name) => self.ws.matvec(name, &xn)?,
-            None => vec![0.0f32; hc],
-        };
-        if inj.len() != hc { return Err(format!("hc inject {} != {hc}", inj.len())); }
         Ok((mix, inj))
     }
 

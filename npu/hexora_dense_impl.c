@@ -11,6 +11,7 @@
 #include <qurt_memory.h>
 #include <qurt.h>
 #include <qurt_hvx.h>
+#include <math.h>
 
 #define HEXORA_NDENSE_MAP 1024
 // Unified budget: 512 dense-tensor slots [0,512), 511 expert slots and
@@ -676,6 +677,55 @@ static void hex_queue_worker(void* arg) {
                         AEEResult r = hexora_npu_dense_matvec(0, a, (const float*)(bp + xoff),
                             (int)b, (float*)(bp + yoff), (int)c, c, b, d);
                         status = (r == AEE_SUCCESS) ? 1u : 0u;
+                    }
+                } else if (op == 4u) { // fused HC mix: xn@128 -> mix@65664
+                    const uint32_t xoff = 128u, yoff = 65664u;
+                    uint32_t dm = 0, hc = 0, dslot = 0, uslot = 0, low = 0, dk = 0, uk = 0;
+                    __builtin_memcpy(&dm, bp + 0, 4); __builtin_memcpy(&hc, bp + 4, 4);
+                    __builtin_memcpy(&dslot, bp + 8, 4); __builtin_memcpy(&uslot, bp + 12, 4);
+                    __builtin_memcpy(&low, bp + 16, 4); __builtin_memcpy(&dk, bp + 20, 4);
+                    __builtin_memcpy(&uk, bp + 24, 4);
+                    uint64_t d = (uint64_t)dm * hc;
+                    if (dm >= 1u && dm <= 2048u && hc >= 1u && hc <= 4u && low >= 1u && low <= 512u &&
+                        dslot < HEXORA_NDENSE_MAP && uslot < HEXORA_NDENSE_MAP &&
+                        g_dense_va[dslot] && g_dense_va[uslot] &&
+                        yoff + (uint64_t)dm * 4u <= buf.size && (uint64_t)xoff + d * 4u <= yoff) {
+                        static float* hx_xn = NULL;
+                        static float* hx_lo = NULL;
+                        static float* hx_g = NULL;
+                        if (!hx_xn) {
+                            hx_xn = (float*)malloc(8192u * 4u);
+                            hx_lo = (float*)malloc(512u * 4u);
+                            hx_g = (float*)malloc(8192u * 4u);
+                        }
+                        if (hx_xn && hx_lo && hx_g) {
+                            const float* xn = (const float*)(bp + xoff);
+                            float* mix = (float*)(bp + yoff);
+                            AEEResult r = hexora_npu_dense_matvec(0, dslot, xn, (int)d, hx_lo,
+                                (int)low, low, (uint32_t)d, dk);
+                            if (r == AEE_SUCCESS) {
+                                float inv = 1.0f / (float)hc;
+                                for (uint32_t j = 0; j < low; ++j) {
+                                    float v = hx_lo[j] * inv;
+                                    hx_lo[j] = v / (1.0f + expf(-v));
+                                }
+                                r = hexora_npu_dense_matvec(0, uslot, hx_lo, (int)low, hx_g,
+                                    (int)d, (uint32_t)d, low, uk);
+                            }
+                            if (r == AEE_SUCCESS) {
+                                float inv = 1.0f / (float)hc;
+                                for (uint32_t c = 0; c < dm; ++c) {
+                                    float acc = 0.0f;
+                                    for (uint32_t s = 0; s < hc; ++s) {
+                                        float gv = hx_g[s * dm + c];
+                                        float sig = 1.0f / (1.0f + expf(-gv));
+                                        acc += xn[s * dm + c] * sig;
+                                    }
+                                    mix[c] = acc * inv;
+                                }
+                                status = 1u;
+                            }
+                        }
                     }
                 }
             }

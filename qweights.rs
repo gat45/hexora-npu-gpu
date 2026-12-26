@@ -119,6 +119,36 @@ impl WeightStore {
         Ok(out)
     }
 
+    /// Resolve/register a supported dense tensor and return its NPU handle.
+    /// Used by fused DSP operations (e.g. HC mix) that call several matvecs
+    /// inside one dspqueue request.
+    pub fn dense_handle(&self, name: &str) -> Option<i32> {
+        if !crate::npu::dense_requested() { return None; }
+        let t = self.tensor_info(name).ok()?;
+        if t.dims.len() != 2 { return None; }
+        let cols = usize::try_from(t.dims[0]).ok()?;
+        if cols < 32 || cols % 32 != 0 || cols > i32::MAX as usize { return None; }
+        let rows = usize::try_from(t.dims[1]).ok()?;
+        if rows == 0 || rows > i32::MAX as usize { return None; }
+        if !matches!(t.ty, crate::quant::GGML_TYPE_Q4_0 | crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q6_K) { return None; }
+        let guard = crate::npu::flag("HEXORA_SENSITIVE_CPU")
+            || (crate::npu::flag("HEXORA_DENSE_BATCH") && std::env::var("HEXORA_SENSITIVE_CPU").as_deref() != Ok("0"));
+        if Self::protected(name, cols) && guard { return None; }
+        let row_len = usize::try_from(row_bytes(t.ty, cols as u64)?).ok()?;
+        let bytes = rows.checked_mul(row_len)?;
+        let data = self.tensor_bytes(name).ok()?;
+        if bytes > data.len() { return None; }
+        let epoch = crate::npu::epoch();
+        let mut cache = self.npu_handles.lock().ok()?;
+        match cache.get(name).copied() {
+            Some((e, h)) if e == epoch && h >= 0 => Some(h),
+            _ => match crate::npu::dense_register(t.ty, rows, cols, &data[..bytes]) {
+                Ok(h) => { cache.insert(name.to_string(), (epoch, h)); Some(h) }
+                Err(e) => { eprintln!("HEXORA_NPU dense register {name}: {e}"); None }
+            }
+        }
+    }
+
     /// Matrix-vector product with a lazily dequantized row-major tensor:
     /// tensor dims [cols, rows] (GGML ne0=cols), y[r] = dot(row r, x).
     /// Large products are split over CPU threads (rows are independent).

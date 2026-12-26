@@ -30,8 +30,8 @@ static uint32_t g_dqsize = 0;
 static int g_dqfd = -1;
 static uint64_t g_dqseq = 0;
 static uint64_t g_dq_calls = 0, g_dq_ok = 0, g_dq_fail = 0;
-static uint64_t g_dq_ns[4] = {0,0,0,0};
-static uint64_t g_dq_nops[4] = {0,0,0,0};
+static uint64_t g_dq_ns[8] = {0};
+static uint64_t g_dq_nops[8] = {0};
 static int g_dq_state = 0; // 0=off, 1=ready, -1=failed
 static uint64_t dq_now_ns(void) {
     struct timespec ts;
@@ -170,7 +170,7 @@ static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
             if (rseq != seq || status != 1) return -3;
             if (rsp_out) memcpy(rsp_out, rmsg, mlen < 192 ? mlen : 192);
             ++g_dq_ok;
-            if (op < 4) { g_dq_ns[op] += dq_now_ns() - t0; g_dq_nops[op]++; }
+            if (op < 8) { g_dq_ns[op] += dq_now_ns() - t0; g_dq_nops[op]++; }
             return 0;
         }
         if (rc != 0x204) return -4;
@@ -451,6 +451,28 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
 #endif
     return (int)hexora_npu_dense_matvec(g_h, e->dsp_slot, x, e->cols, y, e->rows,
                                         (uint32_t)e->rows, (uint32_t)e->cols, (uint32_t)e->kind);
+}
+
+int hexora_client_hc_mix(int down_h, int up_h, const float* xn, int dm, int hc, float* mix) {
+    if (down_h < 0 || down_h >= HEX_DENSE_MAX || up_h < 0 || up_h >= HEX_DENSE_MAX) return -1;
+    if (g_dense[down_h].used != 1 || g_dense[up_h].used != 1) return -1;
+    if (!xn || !mix || dm < 1 || dm > 2048 || hc < 1 || hc > 4) return -2;
+    DenseEnt* de = &g_dense[down_h]; DenseEnt* ue = &g_dense[up_h];
+    uint64_t d = (uint64_t)dm * (uint64_t)hc;
+    if ((uint64_t)de->cols != d || (uint64_t)ue->rows != d || ue->cols != de->rows ||
+        de->rows < 1 || de->rows > 512) return -3;
+    uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)dm * sizeof(float);
+    if (need > HEX_DQ_BYTES || dq_init() != 0) return -4;
+    uint32_t hdr[7];
+    hdr[0] = (uint32_t)dm; hdr[1] = (uint32_t)hc; hdr[2] = de->dsp_slot;
+    hdr[3] = ue->dsp_slot; hdr[4] = (uint32_t)de->rows;
+    hdr[5] = (uint32_t)de->kind; hdr[6] = (uint32_t)ue->kind;
+    memcpy(g_dqbuf, hdr, sizeof(hdr));
+    memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, xn, (size_t)d * sizeof(float));
+    uint8_t rsp[192];
+    if (dq_call(4u, (uint32_t)dm, (uint32_t)hc, (uint32_t)de->rows, 0u, (uint32_t)need, rsp) != 0) return -5;
+    memcpy(mix, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)dm * sizeof(float));
+    return 0;
 }
 
 int hexora_client_dense_release(int handle) {
@@ -747,4 +769,5 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif
+
 
