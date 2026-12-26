@@ -154,19 +154,14 @@ impl Qwen4Model {
                 let d = dm * hc;
                 let mut g = vec![0.0f32; d];
                 let mut inj = vec![0.0f32; hc];
-                let mut got = false;
-                if let Some(iname) = inject_name {
-                    if let Some(ih) = self.ws.dense_handle(iname) {
-                        if crate::npu::hc_mix_inj_g(dh, uh, ih, &xn, dm, hc, &mut g, &mut inj) {
-                            got = true;
-                        }
-                    }
-                } else if crate::npu::hc_mix_g(dh, uh, &xn, dm, hc, &mut g) {
-                    got = true;
-                }
+                let mut got = crate::npu::hc_mix_g(dh, uh, &xn, dm, hc, &mut g);
                 if got {
-                    // La combinaison sigmoide reste sur le CPU (expf natif)
-                    // pour eviter l'emulation double exacte sur le DSP.
+                    // L'inject (petites lignes) reste sur le CPU predecode et
+                    // la sigmoide aussi (expf natif) : le DSP ne fait que
+                    // down+up en un seul aller-retour.
+                    if let Some(iname) = inject_name {
+                        inj = self.ws.matvec(iname, &xn)?;
+                    }
                     let mut mix = vec![0.0f32; dm];
                     for c in 0..dm {
                         let mut acc = 0.0f32;
