@@ -420,7 +420,7 @@ static int run_prepared(const uint8_t* W, const uint8_t* W2, const Q8XBlock* qb,
     p.rows = rows; p.cols = cols; p.nk = cols >> 5; p.nct = nct;
     p.offset = offset; p.has_bias = has_bias;
     void (*job)(void*, unsigned, unsigned) = kind == 0 ? q4_job : kind == 1 ? q6_job : e576_job;
-    if (nct >= 8 && (uint64_t)rows * cols >= 262144u) hex_pool_run(job, &p, 4u);
+    if (nct >= 2 && (uint64_t)rows * cols >= 262144u) hex_pool_run(job, &p, 4u);
     else job(&p, 0, 1);
     return !__atomic_load_n(&p.failed, __ATOMIC_RELAXED);
 }

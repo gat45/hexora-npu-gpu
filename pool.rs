@@ -1,4 +1,4 @@
-//! Small persistent worker pool (created once per process).
+﻿//! Small persistent worker pool (created once per process).
 //! Unlike `thread::scope` per layer, workers are reused across layers and
 //! tokens; the calling thread participates as worker 0.
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let total = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         // keep one hardware thread for the OS/audio/NPU feeder; at most 3 pool threads.
-        let workers = total.saturating_sub(1).min(3).max(1);
+        let workers = total.saturating_sub(1).min(6).max(1);
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
         for _ in 0..workers {
@@ -67,3 +67,4 @@ pub fn run<F: Fn(usize, usize) + Sync>(want: usize, f: F) {
         std::hint::spin_loop();
     }
 }
+

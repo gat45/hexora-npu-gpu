@@ -495,6 +495,20 @@ int hexora_client_hc_mix(int down_h, int up_h, const float* xn, int dm, int hc, 
     return 0;
 }
 
+int hexora_client_math_probe(const float* in, int n, float* out) {
+    if (!in || !out || n < 1 || n > 4096) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) return -2;
+    uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)n * 16u;
+    uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)n * 4u;
+    if (xneed > need) need = xneed;
+    if (need > HEX_DQ_BYTES || dq_init() != 0) return -3;
+    memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, in, (size_t)n * 4u);
+    uint8_t rsp[192];
+    if (dq_call(9u, (uint32_t)n, 0u, 0u, 0u, (uint32_t)need, rsp) != 0) return -4;
+    memcpy(out, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)n * 16u);
+    return 0;
+}
+
 int hexora_client_dense_release(int handle) {
     if (handle < 0 || handle >= HEX_DENSE_MAX || !g_dense[handle].used) return -1;
     DenseEnt* e = &g_dense[handle];

@@ -1,4 +1,4 @@
-//! qwen4exp recurrent SSM/GDN block (30 of the 40 layers).
+﻿//! qwen4exp recurrent SSM/GDN block (30 of the 40 layers).
 //! Implements the causal depthwise conv1d + SiLU + L2 norm on q/k, the
 //! gated delta-rule recurrence with f32 state, output RMSNorm and sigmoid(z)
 //! gating over streamed weights (trunk mmap, no full model load).
@@ -162,7 +162,7 @@ pub fn ssm_step(
     // 2. delta-rule recurrence per value head (persistent pool, built once)
     let q_scale = 1.0f32 / (ds as f32).sqrt();
     let mut att = vec![0.0f32; inner];
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4).min(nv);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(7).min(nv);
     let err = std::sync::atomic::AtomicBool::new(false);
     let attp = att.as_mut_ptr() as usize;
     let stp = st.ssm.as_mut_ptr() as usize;
@@ -244,3 +244,4 @@ mod tests {
         assert_eq!(state[2], 0.0);
     }
 }
+

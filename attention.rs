@@ -1,4 +1,4 @@
-//! qwen4exp full-attention layers (every 4th layer: 3, 7, ..., 39).
+﻿//! qwen4exp full-attention layers (every 4th layer: 3, 7, ..., 39).
 //! Gated GQA with RMSNorm on q/k per head, partial RoPE (n_rot=64), Sigmoid
 //! output gate from the second half of attn_q. For context <= indexer top_k
 //! (2048) the QSA indexer selects every causal key, so dense causal attention
@@ -212,7 +212,7 @@ pub fn attn_step(
     let n_rep = (nh / nkv).max(1);
     let mut attn = vec![0.0f32; nh * vd];
     let attn_ptr = attn.as_mut_ptr() as usize;
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4).min(nh);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(7).min(nh);
     let qs_s = &qs[..];
     let gates_s = &gates[..];
     let selected_s = &selected[..];
@@ -320,3 +320,4 @@ mod tests {
         assert!((x[1] - 4.0 * inv).abs() < 1e-6);
     }
 }
+

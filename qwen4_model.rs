@@ -53,7 +53,8 @@ impl Qwen4Model {
         let ple_state = if cfg.ple_layers.is_empty() { None } else { Some(PleState::new(&cfg)) };
         let stride = (cfg.n_embd / 32) * (cfg.expert_ff / 32) * 1728;
         let predictor = if crate::npu::flag("HEXORA_PREDICT") && cfg.n_expert > 0
-            && Self::bank_has_overflow(cfg.n_layer, cfg.n_used, stride) {
+            && (Self::bank_has_overflow(cfg.n_layer, cfg.n_used, stride)
+                || crate::npu::flag("HEXORA_PREDICT_ALWAYS")) {
             Some(crate::lookahead::Predictor::new(cfg.n_layer, cfg.n_expert))
         } else { None };
         Ok(Self {
