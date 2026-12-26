@@ -635,10 +635,50 @@ static void hex_queue_worker(void* arg) {
             uint8_t rsp[192];
             __builtin_memset(rsp, 0, sizeof(rsp));
             uint64_t seq = 0;
+            uint32_t op = 0, a = 0, b = 0, c = 0, d = 0;
             __builtin_memcpy(&seq, msg, 8);
-            uint32_t status = 1, nb = nbufs, nt = 0, no = 0;
-            uint64_t usecs = 0x713;
+            if (mlen >= 28) {
+                __builtin_memcpy(&op, msg + 8, 4);
+                __builtin_memcpy(&a, msg + 12, 4);
+                __builtin_memcpy(&b, msg + 16, 4);
+                __builtin_memcpy(&c, msg + 20, 4);
+                __builtin_memcpy(&d, msg + 24, 4);
+            }
+            uint32_t status = 0;
+            uint8_t* bp = (nbufs >= 1 && buf.ptr) ? (uint8_t*)buf.ptr : NULL;
+            if (bp && buf.size >= 32u && op == 0u) { // probe echo/marker path
+                __builtin_memcpy(rsp + 96, bp, 16);
+                uint32_t mark = 0x4845584fu;
+                __builtin_memcpy(bp + 16, &mark, 4);
+                status = 1u;
+            } else if (bp && buf.size >= 128u) {
+                if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
+                    const uint32_t xoff = 128u, yoff = 16512u;
+                    if (a >= 6u && a <= 24u && (a % 3u) == 0u && b <= 4096u &&
+                        yoff + (uint64_t)c * 4u <= buf.size) {
+                        AEEResult r = hexora_npu_dense_batch(0, (const uint32*)bp, (int)a,
+                            (const float*)(bp + xoff), (int)b, (float*)(bp + yoff), (int)c, d);
+                        status = (r == AEE_SUCCESS) ? 1u : 0u;
+                    }
+                } else if (op == 2u) { // routed_group: slots@0, versions@64, x@128, y@16512
+                    const uint32_t xoff = 128u, yoff = 16512u;
+                    if (a >= 1u && a <= 8u && b <= 4096u &&
+                        yoff + (uint64_t)a * (uint64_t)b * 4u <= buf.size) {
+                        AEEResult r = hexora_npu_routed_group(0, (const uint32*)bp, (int)a,
+                            (const uint64*)(bp + 64), (int)a, (const float*)(bp + xoff),
+                            (int)b, (float*)(bp + yoff), (int)(a * b), b, c);
+                        status = (r == AEE_SUCCESS) ? 1u : 0u;
+                    }
+                } else if (op == 0u) { // probe echo/marker path
+                    __builtin_memcpy(rsp + 96, bp, 16);
+                    uint32_t mark = 0x4845584fu;
+                    __builtin_memcpy(bp + 16, &mark, 4);
+                    status = 1u;
+                }
+            }
+            uint64_t usecs = 0;
             uint32_t magic = 0x4f505333u;
+            uint32_t nb = nbufs, nt = 0, no = 0;
             __builtin_memcpy(rsp + 0, &seq, 8);
             __builtin_memcpy(rsp + 24, &status, 4);
             __builtin_memcpy(rsp + 28, &nb, 4);
@@ -646,7 +686,12 @@ static void hex_queue_worker(void* arg) {
             __builtin_memcpy(rsp + 36, &no, 4);
             __builtin_memcpy(rsp + 40, &usecs, 8);
             __builtin_memcpy(rsp + 88, &magic, 4);
-            rc = dspqueue_write(q, 0, 0, NULL, sizeof(rsp), rsp, 1000);
+            if (nbufs >= 1 && buf.ptr && buf.size >= 32) {
+                buf.flags = 0x90u; // flush sender + invalidate recipient
+                rc = dspqueue_write(q, 0, 1, &buf, sizeof(rsp), rsp, 1000);
+            } else {
+                rc = dspqueue_write(q, 0, 0, NULL, sizeof(rsp), rsp, 1000);
+            }
             if (rc != 0) g_hxq_rc = rc;
         } else if (rc != 0x204 && rc != 0x8000040c) {
             g_hxq_rc = rc;

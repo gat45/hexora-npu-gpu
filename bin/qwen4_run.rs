@@ -188,6 +188,7 @@ fn main() {
         println!("QWEN4_GEN_OK tokens={} text={:?}", out_ids.len(), m.tokenizer.decode(&out_ids));
         report_npu(require_npu);
         println!("QWEN4_RUN_DONE");
+        moteur::npu::shutdown();
         return;
     }
 
@@ -211,4 +212,5 @@ fn main() {
     }
     report_npu(require_npu);
     println!("QWEN4_RUN_DONE");
+    moteur::npu::shutdown();
 }

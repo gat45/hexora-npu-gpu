@@ -58,6 +58,9 @@ int main(void) {
     printf("rpcmem_alloc2 %p\n", p);
     if (p) {
         memset(p, 0, sz);
+        uint8_t pattern[16];
+        for (int i = 0; i < 16; ++i) pattern[i] = (uint8_t)(0x30 + i);
+        memcpy(p, pattern, 16);
         int fd = rpcmem_to_fd(p);
         int mrc = fastrpc_mmap(domain, fd, p, 0, sz, FASTRPC_MAP_FD);
         printf("fd=%d fastrpc_mmap rc=%d\n", fd, mrc);
@@ -98,6 +101,12 @@ int main(void) {
             }
             printf("read_noblock polls=%d last=%d flags=%u nbufs=%u mlen=%u rseq=0x%llx status=%u magic=0x%x\n",
                    polls, last, flags, nbufs, mlen, (unsigned long long)rseq, status, rmagic);
+            if (last == 0 && mlen >= 112) {
+                uint32_t mark = 0;
+                memcpy(&mark, (uint8_t*)p + 16, 4);
+                printf("buf_roundtrip rsp96=%.16s host_mark=0x%x rb_fd=%u rb_size=%u rb_off=%u rb_flags=0x%x\n",
+                       (char*)rmsg + 96, mark, rb.fd, rb.size, rb.offset, rb.flags);
+            }
             fastrpc_munmap(domain, fd, p, sz);
         }
         rpcmem_free(p);

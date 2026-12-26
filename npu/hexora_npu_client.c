@@ -12,12 +12,28 @@
 #include <hexora_npu.h>
 #include <remote.h>
 #include <rpcmem.h>
+#include <dspqueue.h>
+#define HX_DSPQUEUE 1
 #define HEX_RPCMEM_HEAP 25
 #define HEX_RPCMEM_FLAGS 1
+#define HEX_DQ_BYTES (4u * 1024u * 1024u)
+#define HEX_DQ_XOFF 128u
+#define HEX_DQ_YOFF (128u + 16384u)
 
 static remote_handle64 g_h = 0;
 static int g_open_rc = -1;
 static int g_domain = 3;
+static dspqueue_t g_dq = NULL;
+static void* g_dqbuf = NULL;
+static uint32_t g_dqsize = 0;
+static int g_dqfd = -1;
+static uint64_t g_dqseq = 0;
+static uint64_t g_dq_calls = 0, g_dq_ok = 0, g_dq_fail = 0;
+static int g_dq_state = 0; // 0=off, 1=ready, -1=failed
+static int dspqueue_enabled(void) {
+    const char* v = getenv("HEXORA_DSPQUEUE");
+    return v && *v && strcmp(v, "0") != 0;
+}
 
 int hexora_client_open(void) {
     if (g_h != 0) return 0;
@@ -55,8 +71,104 @@ int hexora_client_open(void) {
 
 static int fexp_release_all(void);
 static int dense_release_all(void);
+
+static int dq_init(void) {
+    if (g_dq_state == 1) return 0;
+    if (g_dq_state < 0) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) { g_dq_state = -1; return -1; }
+    if (dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &g_dq) != 0 || !g_dq) {
+        g_dq = NULL; g_dq_state = -1; return -1;
+    }
+    uint64_t qid = 0;
+    if (dspqueue_export(g_dq, &qid) != 0 || hexora_npu_queue_start(g_h, qid) != 0) {
+        dspqueue_close(g_dq); g_dq = NULL; g_dq_state = -1; return -1;
+    }
+    usleep(200000); // let the DSP worker import the queue
+    g_dqbuf = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, HEX_DQ_BYTES);
+    if (!g_dqbuf) goto fail;
+    memset(g_dqbuf, 0, HEX_DQ_BYTES);
+    g_dqfd = rpcmem_to_fd(g_dqbuf);
+    if (g_dqfd < 0) goto fail;
+    if (fastrpc_mmap(g_domain, g_dqfd, g_dqbuf, 0, HEX_DQ_BYTES, FASTRPC_MAP_FD) != 0) goto fail;
+    g_dqsize = HEX_DQ_BYTES;
+    g_dq_state = 1;
+    return 0;
+fail:
+    if (g_dqbuf) { rpcmem_free(g_dqbuf); g_dqbuf = NULL; }
+    g_dqfd = -1;
+    if (g_dq) { dspqueue_close(g_dq); g_dq = NULL; }
+    g_dq_state = -1;
+    return -1;
+}
+
+static void dq_shutdown(void) {
+    if (dspqueue_enabled() && g_dq_calls) {
+        fprintf(stderr, "HEXORA_DSPQUEUE calls=%llu ok=%llu failed=%llu\n",
+            (unsigned long long)g_dq_calls, (unsigned long long)g_dq_ok,
+            (unsigned long long)(g_dq_calls - g_dq_ok));
+    }
+    if (g_dq_state == 1) {
+        (void)hexora_npu_queue_stop(g_h);
+        usleep(30000);
+    }
+    if (g_dqbuf) {
+        if (g_dqfd >= 0) (void)fastrpc_munmap(g_domain, g_dqfd, g_dqbuf, HEX_DQ_BYTES);
+        rpcmem_free(g_dqbuf);
+    }
+    g_dqbuf = NULL; g_dqfd = -1; g_dqsize = 0;
+    if (g_dq) { (void)dspqueue_close(g_dq); g_dq = NULL; }
+    g_dq_state = 0;
+}
+
+/* Submit one 32-byte request message referencing g_dqbuf and wait for the
+ * 192-byte response. payload_size is the referenced buffer size. */
+static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                   uint32_t payload_size, uint8_t* rsp_out) {
+    ++g_dq_calls;
+    if (dq_init() != 0 || payload_size > g_dqsize) return -1;
+    uint8_t msg[32];
+    memset(msg, 0, sizeof(msg));
+    uint64_t seq = ++g_dqseq;
+    memcpy(msg + 0, &seq, 8);
+    memcpy(msg + 8, &op, 4);
+    memcpy(msg + 12, &a, 4);
+    memcpy(msg + 16, &b, 4);
+    memcpy(msg + 20, &c, 4);
+    memcpy(msg + 24, &d, 4);
+    struct dspqueue_buffer ob;
+    memset(&ob, 0, sizeof(ob));
+    ob.fd = (uint32_t)g_dqfd;
+    ob.size = payload_size;
+    ob.offset = 0;
+    ob.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    ob.ptr = g_dqbuf;
+    int rc = dspqueue_write(g_dq, 0, 1, &ob, sizeof(msg), msg, 200000);
+    if (rc != 0) return -1;
+    uint8_t rmsg[192];
+    for (uint32_t polls = 0; polls < 2000000u; ++polls) {
+        uint32_t flags = 0, nbufs = 0, mlen = 0;
+        struct dspqueue_buffer rb;
+        memset(&rb, 0, sizeof(rb));
+        rc = dspqueue_read_noblock(g_dq, &flags, 1, &nbufs, &rb, sizeof(rmsg), &mlen, rmsg);
+        if (rc == 0) {
+            if (mlen < 24) return -2;
+            uint64_t rseq = 0; uint32_t status = 0;
+            memcpy(&rseq, rmsg, 8);
+            memcpy(&status, rmsg + 24, 4);
+            if (rseq != seq || status != 1) return -3;
+            if (rsp_out) memcpy(rsp_out, rmsg, mlen < 192 ? mlen : 192);
+            ++g_dq_ok;
+            return 0;
+        }
+        if (rc != 0x204) return -4;
+        if ((polls & 255u) == 0) usleep(50);
+    }
+    return -5;
+}
+
 int hexora_client_close(void) {
     if (g_h != 0) {
+        dq_shutdown();
         if (!dense_release_all()) {
             fprintf(stderr, "HEXORA_DENSE: close postponed; live mapping\n");
             return -1;
@@ -583,6 +695,25 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
         left-=e->rows;
     }
     if (left) return -4;
+#ifdef HX_DSPQUEUE
+    if (dspqueue_enabled()) {
+        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)len * sizeof(float);
+        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)cols * sizeof(float);
+        if (xneed > need) need = xneed;
+        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+            uint32_t words = (uint32_t)(3 * count);
+            // plan is local int[24]; write as uint32 words
+            uint32_t* pbuf = (uint32_t*)g_dqbuf;
+            for (int i = 0; i < 3 * count; ++i) pbuf[i] = (uint32_t)plan[i];
+            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)cols * sizeof(float));
+            uint8_t rsp[192];
+            if (dq_call(1u, words, (uint32_t)cols, (uint32_t)len, (uint32_t)dma, (uint32_t)need, rsp) == 0) {
+                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)len * sizeof(float));
+                return 0;
+            }
+        }
+    }
+#endif
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
 #endif

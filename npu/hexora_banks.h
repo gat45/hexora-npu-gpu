@@ -240,8 +240,26 @@ int hexora_client_group(const char* path,int layer,int layers,const uint32_t* id
     }
     if (fstat(fd,&after) || !same_file(&before,&after)) goto done;
     hx_predict(layer,layers,bytes);
-    rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
-    if (!rc) {
+    rc=-1;
+#ifdef HX_DSPQUEUE
+    if (dspqueue_enabled()) {
+        uint64_t need = (uint64_t)HEX_DQ_YOFF + (uint64_t)count * (uint64_t)embd * sizeof(float);
+        uint64_t xneed = (uint64_t)HEX_DQ_XOFF + (uint64_t)embd * sizeof(float);
+        if (xneed > need) need = xneed;
+        if (need <= HEX_DQ_BYTES && dq_init() == 0) {
+            memcpy(g_dqbuf, slots, (size_t)count * sizeof(uint32_t));
+            memcpy((uint8_t*)g_dqbuf + 64, versions, (size_t)count * sizeof(uint64_t));
+            memcpy((uint8_t*)g_dqbuf + HEX_DQ_XOFF, x, (size_t)embd * sizeof(float));
+            uint8_t rsp[192];
+            if (dq_call(2u, (uint32_t)count, (uint32_t)embd, (uint32_t)ff, 0u, (uint32_t)need, rsp) == 0) {
+                memcpy(y, (uint8_t*)g_dqbuf + HEX_DQ_YOFF, (size_t)count * (size_t)embd * sizeof(float));
+                rc = 0;
+            }
+        }
+    }
+#endif
+    if (rc != 0) rc=hexora_npu_routed_group(g_h,slots,count,versions,count,x,embd,y,embd*count,embd,ff);
+    if (rc == 0) {
         ++hx_groups;
         hx_remember(layer,layers,fd,&before,ids,count,keep,bytes);
     }
