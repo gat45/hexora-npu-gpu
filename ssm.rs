@@ -154,29 +154,42 @@ pub fn ssm_step(
         }
     }
 
-    // 2. delta-rule recurrence per value head
+    // 2. delta-rule recurrence per value head (persistent pool, built once)
     let q_scale = 1.0f32 / (ds as f32).sqrt();
     let mut att = vec![0.0f32; inner];
-    for vh in 0..nv {
-        let kh = vh % nkh;
-        let q = &conv_out[kh * ds..(kh + 1) * ds];
-        let k = &conv_out[kd + kh * ds..kd + (kh + 1) * ds];
-        let v = &conv_out[2 * kd + vh * ds..2 * kd + (vh + 1) * ds];
-        let (o, state_slice) = att.split_at_mut(vh * ds);
-        // state slice is contiguous in st.ssm
-        let sbase = vh * ds * ds;
-        let mut ovec = vec![0.0f32; ds];
-        // borrow state carefully
-        let _ = o;
-        delta_rule_step(&mut st.ssm[sbase..sbase + ds * ds], q, k, v, alpha[vh], beta[vh], q_scale, &mut ovec, ds)?;
-        // 3. gated RMS norm: rms_norm * norm_w * sigmoid(z)
-        let mean = ovec.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / ds as f64;
-        let rinv = 1.0f32 / ((mean as f32) + eps).sqrt();
-        let zoff = vh * ds;
-        for i in 0..ds {
-            att[vh * ds + i] = ovec[i] * rinv * norm_w[i] * sigmoid(z[zoff + i]);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4).min(nv);
+    let err = std::sync::atomic::AtomicBool::new(false);
+    let attp = att.as_mut_ptr() as usize;
+    let stp = st.ssm.as_mut_ptr() as usize;
+    let conv = &conv_out[..];
+    let alpha_s = &alpha[..];
+    let beta_s = &beta[..];
+    let z_s = &z[..];
+    let norm_s = &norm_w[..];
+    crate::pool::run(workers, |tid, nthr| {
+        let per = (nv + nthr - 1) / nthr;
+        let h0 = tid * per;
+        let h1 = (h0 + per).min(nv);
+        for vh in h0..h1 {
+            let kh = vh % nkh;
+            let q = &conv[kh * ds..(kh + 1) * ds];
+            let k = &conv[kd + kh * ds..kd + (kh + 1) * ds];
+            let v = &conv[2 * kd + vh * ds..2 * kd + (vh + 1) * ds];
+            let o = unsafe { std::slice::from_raw_parts_mut((attp as *mut f32).add(vh * ds), ds) };
+            let state = unsafe { std::slice::from_raw_parts_mut((stp as *mut f32).add(vh * ds * ds), ds * ds) };
+            if delta_rule_step(state, q, k, v, alpha_s[vh], beta_s[vh], q_scale, o, ds).is_err() {
+                err.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let mean = o.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / ds as f64;
+            let rinv = 1.0f32 / ((mean as f32) + eps).sqrt();
+            let zoff = vh * ds;
+            for i in 0..ds {
+                o[i] = o[i] * rinv * norm_s[i] * sigmoid(z_s[zoff + i]);
+            }
         }
-    }
+    });
+    if err.load(std::sync::atomic::Ordering::Relaxed) { return Err("delta_rule_step buffer error".into()); }
 
     // 4. output projection [inner -> embd]
     ws.matvec(&format!("{p}.ssm_out.weight"), &att)
