@@ -2,6 +2,19 @@
 #include "remote.idl"
 
 interface hexora_npu : remote_handle64 {
-   AEEResult add(in sequence<float> a, in sequence<float> b, rout sequence<float> c);
    AEEResult ping(in uint32 value, rout uint32 out_value);
+   AEEResult matmul(in sequence<float> a, in sequence<float> b, rout sequence<float> res, in uint32 m, in uint32 n, in uint32 k);
+   AEEResult tiled_matvec(in sequence<uint8> w, in sequence<float> x, rout sequence<float> y, in uint32 ne0, in uint32 ne1);
+   AEEResult tiled_ffn(in sequence<uint8> w, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
+   AEEResult tiled_ffn_rep(in sequence<uint8> w, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff, in uint32 iters);
+   AEEResult hvx_probe(in sequence<uint32> inp, rout sequence<uint32> outp);
+   AEEResult slab_upload(in sequence<uint8> w, in uint32 slot, in uint32 ntiles);
+   AEEResult slab_ffn(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
+   AEEResult slab_free(in uint32 slot);
+   AEEResult dense_map(in int32 fd, in uint64 size, rout uint32 slot);
+   AEEResult dense_map_nc(in int32 fd, in uint64 size, rout uint32 slot);
+   AEEResult dense_unmap(in uint32 slot, in uint64 size);
+   AEEResult dense_matvec(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 rows, in uint32 cols, in uint32 kind);
+   AEEResult dense_ffn(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
+   AEEResult dense_ffn576(in uint32 slot, in sequence<float> x, rout sequence<float> y, in uint32 embd, in uint32 ff);
 };

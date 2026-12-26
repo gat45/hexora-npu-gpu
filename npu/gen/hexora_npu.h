@@ -253,8 +253,21 @@ __QAIC_HEADER_EXPORT int __QAIC_HEADER(hexora_npu_open)(const char* uri, remote_
     * @retval, 0 on success, should always succeed
     */
 __QAIC_HEADER_EXPORT int __QAIC_HEADER(hexora_npu_close)(remote_handle64 h) __QAIC_HEADER_ATTRIBUTE;
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_add)(remote_handle64 _h, const float* a, int aLen, const float* b, int bLen, float* c, int cLen) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_ping)(remote_handle64 _h, uint32 value, uint32* out_value) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_matmul)(remote_handle64 _h, const float* a, int aLen, const float* b, int bLen, float* res, int resLen, uint32 m, uint32 n, uint32 k) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_tiled_matvec)(remote_handle64 _h, const uint8* w, int wLen, const float* x, int xLen, float* y, int yLen, uint32 ne0, uint32 ne1) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_tiled_ffn)(remote_handle64 _h, const uint8* w, int wLen, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_tiled_ffn_rep)(remote_handle64 _h, const uint8* w, int wLen, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff, uint32 iters) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_hvx_probe)(remote_handle64 _h, const uint32* inp, int inpLen, uint32* outp, int outpLen) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_slab_upload)(remote_handle64 _h, const uint8* w, int wLen, uint32 slot, uint32 ntiles) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_slab_ffn)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_slab_free)(remote_handle64 _h, uint32 slot) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_map)(remote_handle64 _h, int32 fd, uint64 size, uint32* slot) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_map_nc)(remote_handle64 _h, int32 fd, uint64 size, uint32* slot) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_unmap)(remote_handle64 _h, uint32 slot, uint64 size) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_matvec)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 rows, uint32 cols, uint32 kind) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_ffn)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(hexora_npu_dense_ffn576)(remote_handle64 _h, uint32 slot, const float* x, int xLen, float* y, int yLen, uint32 embd, uint32 ff) __QAIC_HEADER_ATTRIBUTE;
 #ifndef hexora_npu_URI
 #define hexora_npu_URI "file:///libhexora_npu_skel.so?hexora_npu_skel_handle_invoke&_modver=1.0"
 #endif /*hexora_npu_URI*/
