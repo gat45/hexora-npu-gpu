@@ -32,4 +32,11 @@ QWEN4_RUN_DONE
     invoke(True,*args)
     (right/"000001.f32le").write_bytes(raw[:-1]);invoke(False,*args)
     (right/"000001.f32le").write_bytes(struct.pack("<ff",1,3));invoke(False,*args)
-    print("oracle: 2 positive cases and 10 rejection cases passed")
+    profile=s.replace("audit=false","audit=true").replace("IDS [1]","IDS [1,2,3]")
+    phase="emb=1 ple=1 hc1=1 core=1 hc2=1 moe=1 head=1"
+    profile+=f"HX_CHUNK pos=0 rows=3 predict_us=0\nHX_PHASE pos=0 {phase}\n"
+    profile+=f"HX_CHUNK pos=3 rows=1 predict_us=2\nHX_PHASE pos=3 {phase}\n"
+    (right/"000001.f32le").write_bytes(raw)
+    a.write_text(profile);b.write_text(profile);invoke(True,*args)
+    b.write_text(profile.replace("rows=3","rows=4"));invoke(False,*args)
+    print("oracle: 3 positive cases and 11 rejection cases passed")

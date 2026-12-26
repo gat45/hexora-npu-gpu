@@ -842,6 +842,8 @@ static int dense_matvec_q4k_exact_f32(const uint8_t* __restrict W, const float* 
 }
 #pragma clang fp contract(on)
 #include "hexora_dense_batch.h"
+#define HX_PREFILL_DSP
+#include "hexora_prefill.h"
 
 static int hx_hmx_dense_q4(const uint8_t* W, const float* x, float* y,
                            uint32_t rows, uint32_t cols, int is_q4k);
@@ -1779,7 +1781,9 @@ static void hex_queue_worker(void* arg) {
                 __builtin_memcpy(bp + 16, &mark, 4);
                 status = 1u;
             } else if (bp && buf.size >= 128u) {
-                if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
+                if (op == 12u) {
+                    status = hx_prefill_execute(bp,buf.size,a,b,c,d) ? 1u : 0u;
+                } else if (op == 1u) { // dense_batch: plan@0, x@128, y@16512
                     const uint32_t xoff = 128u, yoff = 65664u;
                     if (a >= 6u && a <= 24u && (a % 3u) == 0u && b <= 16384u &&
                         yoff + (uint64_t)c * 4u <= buf.size) {

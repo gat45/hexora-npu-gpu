@@ -22,7 +22,7 @@ static int hexora_npu_routed_group(int h,const uint32_t* slots,int n,const uint6
  ++rpc_count;
  for(int i=0;i<n;i++) {
    uint32_t s=slots[i]; const unsigned char* src;
-   if(s&0x80000000u) src=mapping[s&0xffffu]+(size_t)((s>>16)&0x7fffu)*4096u;
+   if(s&0x80000000u) src=mapping[s&0xffffu]+(size_t)((s>>16)&0x7fffu)*8192u;
    else src=mapping[s];
    for(int j=0;j<e;j++) y[i*e+j]=src[j];
  }

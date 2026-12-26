@@ -58,10 +58,9 @@ impl WeightStore {
             || name.ends_with(".attn_output.weight")
     }
 
-    pub(crate) fn try_batch<const N:usize>(&self,names:&[String;N],x:&[f32])->Option<[Vec<f32>;N]> {
+    fn batch_plan<const N:usize>(&self,names:&[String;N],cols:usize)->Option<([i32;N],[usize;N])> {
         let mut sizes=[0usize;N];
         let mut handles=[0i32;N];
-        let cols=x.len();
         if cols<32 || cols%32!=0 {return None;}
         for (i,name) in names.iter().enumerate() {
             let t=self.tensor_info(name).ok()?;
@@ -86,6 +85,23 @@ impl WeightStore {
             if h<0 {crate::npu::note_batch_error();return None;}
             handles[i]=h;
         }
+        Some((handles,sizes))
+    }
+
+    pub(crate) fn prefill_moe(&self, prefix:&str, xs:&[Vec<f32>])->Option<Vec<[Vec<f32>;3]>> {
+        let names=["ffn_gate_inp","ffn_gate_shexp","ffn_up_shexp"].map(|s|format!("{prefix}.{s}.weight"));
+        let (handles,sizes)=self.batch_plan(&names,xs.first()?.len())?;
+        let rows=sizes.iter().try_fold(0usize,|s,&r|s.checked_add(r))?;
+        let flat=crate::npu::prefill(&handles,xs,rows,crate::npu::flag("HEXORA_DMA"))?;
+        Some(flat.chunks_exact(rows).map(|row|{
+            let mut start=0;
+            sizes.map(|size|{let a=start;start+=size;row[a..start].to_vec()})
+        }).collect())
+    }
+
+    pub(crate) fn try_batch<const N:usize>(&self,names:&[String;N],x:&[f32])->Option<[Vec<f32>;N]> {
+        let cols=x.len();
+        let (handles,sizes)=self.batch_plan(names,cols)?;
         let total=sizes.iter().try_fold(0usize,|s,&r|s.checked_add(r))?;
         let start=std::time::Instant::now();
         let Some(flat)=crate::npu::batch(&handles,x,total,crate::npu::flag("HEXORA_DMA")) else {
@@ -161,6 +177,27 @@ impl WeightStore {
         eprintln!("HX_MATRIX name={} cols={} us={} dense_calls={} ok={}",name,x.len(),start.elapsed().as_micros(),
             crate::npu::dense_stats().1-before.1,result.is_ok());
         result
+    }
+
+    /// Compute X W^T with M input rows. Traverse each weight row once
+    /// across the microbatch and retain the reference dot reduction order.
+    pub(crate) fn project_rows(&self, name: &str, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, String> {
+        let t = self.tensor_info(name)?;
+        let cols = t.dims.first().copied().unwrap_or(0) as usize;
+        if cols == 0 || xs.iter().any(|x| x.len() != cols) {
+            return Err(format!("{name}: invalid input width"));
+        }
+        let rows = t.elements() as usize / cols;
+        let stride = row_bytes(t.ty, cols as u64).ok_or("unsupported row layout")? as usize;
+        let data = self.tensor_bytes(name)?;
+        if stride == 0 || rows > data.len() / stride { return Err(format!("{name}: truncated")); }
+        let mut ys = vec![vec![0.0; rows]; xs.len()];
+        for (r, row) in data.chunks_exact(stride).take(rows).enumerate() {
+            for (x, y) in xs.iter().zip(&mut ys) {
+                y[r] = row_dot(t.ty, row, x)?;
+            }
+        }
+        Ok(ys)
     }
 
     fn project_one(&self, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {

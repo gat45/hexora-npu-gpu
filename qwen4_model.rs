@@ -287,6 +287,7 @@ impl Qwen4Model {
         let mut res = vec![0.0f32; d];
         for s in 0..hc { res[s * dm..(s + 1) * dm].copy_from_slice(&emb); }
         let pos = self.pos;
+        let mut predict_us=0u128;
         let debug_pred = crate::npu::flag("HEXORA_PREDICT_DEBUG");
         let mut pending_pred: Vec<u32> = Vec::new();
         for l in 0..self.cfg.n_layer {
@@ -354,6 +355,7 @@ impl Qwen4Model {
                         if debug_pred { next_pred = Some(ids); }
                     }
                 }
+                if prof { predict_us+=_tpred.elapsed().as_micros(); }
                 crate::prof::add(&crate::prof::PRED, _tpred);
             }
             let _tmo = std::time::Instant::now();
@@ -374,6 +376,7 @@ impl Qwen4Model {
                         if debug_pred { next_pred = Some(ids); }
                     }
                 }
+                if prof { predict_us+=_tpred.elapsed().as_micros(); }
                 crate::prof::add(&crate::prof::PRED, _tpred);
             }
             if debug_pred && !pending_pred.is_empty() {
@@ -407,6 +410,7 @@ impl Qwen4Model {
                 t(&crate::prof::MOE_ROUTER), t(&crate::prof::MOE_TOPK), t(&crate::prof::MOE_GROUP),
                 t(&crate::prof::MOE_SHARED), t(&crate::prof::MOE_REST), t(&crate::prof::HEAD),
                 t(&crate::prof::PRED), t(&crate::prof::HC_COMBINE));
+            eprintln!("HX_CHUNK pos={pos} rows=1 predict_us={predict_us}");
             eprintln!("HX_PHASE pos={pos} emb={} ple={} hc1={} core={} hc2={} moe={} head={}",t_emb.as_micros(),t_ple.as_micros(),t_hc1.as_micros(),t_core.as_micros(),t_hc2.as_micros(),t_moe.as_micros(),t_head.as_micros());
             eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
                 t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
@@ -416,15 +420,170 @@ impl Qwen4Model {
         Ok(logits)
     }
 
+    fn forward_chunk(&mut self, ids: &[u32], want_logits: bool) -> Result<Vec<f32>, String> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        if ids.len() > self.max_ctx.saturating_sub(self.pos) { return Err(format!("context full at {}", self.max_ctx)); }
+        self.init_vectors();
+        let dm = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let prof = std::env::var("HEXORA_PROF").map(|v| v == "1").unwrap_or(false);
+        let mut t_emb = std::time::Duration::ZERO;
+        let mut t_ple = std::time::Duration::ZERO;
+        let mut t_hc1 = std::time::Duration::ZERO;
+        let mut t_core = std::time::Duration::ZERO;
+        let mut t_hc2 = std::time::Duration::ZERO;
+        let mut t_moe = std::time::Duration::ZERO;
+        let mut t_head = std::time::Duration::ZERO;
+        let _t0 = std::time::Instant::now();
+        let mut rows = Vec::with_capacity(ids.len());
+        for &token in ids {
+            let emb = self.token_embedding(token)?;
+            rows.push(emb.repeat(hc));
+        }
+        t_emb += _t0.elapsed();
+        crate::prof::add(&crate::prof::EMB, _t0);
+        let pos = self.pos;
+        self.tokens.extend_from_slice(ids);
+        use crate::moe::{moe_router_pre, moe_block_pre, MoePre};
+        for l in 0..self.cfg.n_layer {
+            let p = format!("blk.{l}");
+            let mut mixes = Vec::with_capacity(ids.len());
+            let mut injections = Vec::with_capacity(ids.len());
+            for (offset, res) in rows.iter_mut().enumerate() {
+                let pos = self.pos + offset;
+                let _tp = std::time::Instant::now();
+                if self.cfg.is_ple_layer(l) {
+                    if let Some(ps) = self.ple_state.as_mut() {
+                        ple_apply(&self.ws, &self.cfg, l, ps, res, &self.tokens[..=pos])?;
+                    }
+                }
+                t_ple += _tp.elapsed();
+                crate::prof::add(&crate::prof::PLE, _tp);
+                let _tc1 = std::time::Instant::now();
+                let (mix, inj) = self.hc_mix(&format!("{p}.hc_attn"), res, Some(&format!("{p}.hc_attn_inject.weight")))?;
+                t_hc1 += _tc1.elapsed();
+                let _tcore = std::time::Instant::now();
+                let out = if self.cfg.is_full_attention(l) {
+                    if self.layers[l].attn.is_none() {
+                        self.layers[l].attn = Some(AttnState::new(&self.cfg, self.max_ctx));
+                    }
+                    attn_step(&self.ws, &self.cfg, l, self.layers[l].attn.as_mut().unwrap(), &mix, pos)?
+                } else {
+                    if self.layers[l].ssm.is_none() {
+                        self.layers[l].ssm = Some(SsmState::new(&self.cfg));
+                    }
+                    ssm_step(&self.ws, &self.cfg, l, self.layers[l].ssm.as_mut().unwrap(), &mix)?
+                };
+                Self::hc_combine(res, &out, &inj, hc, dm);
+                t_core += _tcore.elapsed();
+
+                let _tc2 = std::time::Instant::now();
+                let (mix2, inj2) = self.hc_mix(&format!("{p}.hc_ffn"), res, Some(&format!("{p}.hc_ffn_inject.weight")))?;
+                t_hc2 += _tc2.elapsed();
+                mixes.push(mix2);
+                injections.push(inj2);
+            }
+            // Keep the native dense dispatch when enabled. A CPU substitution
+            // for a quantized DSP projection can change the router top-k.
+            let mut projected = Vec::new();
+            if ids.len() > 1 && !crate::npu::dense_requested() {
+                let start = std::time::Instant::now();
+                let lg = self.ws.project_rows(&format!("{p}.ffn_gate_inp.weight"), &mixes)?;
+                let gt = self.ws.project_rows(&format!("{p}.ffn_gate_shexp.weight"), &mixes)?;
+                let up = self.ws.project_rows(&format!("{p}.ffn_up_shexp.weight"), &mixes)?;
+                projected = lg.into_iter().zip(gt).zip(up).map(|((l,g),u)| [l,g,u]).collect();
+                t_moe += start.elapsed();
+                crate::prof::add(&crate::prof::MOE_ROUTER, start);
+            }
+            if ids.len()>1 && crate::npu::dense_requested() && crate::npu::flag("HEXORA_DENSE_BATCH")
+                && crate::npu::flag("HEXORA_DSPQUEUE") && crate::npu::flag("HEXORA_PREFILL_DSP") {
+                let start=std::time::Instant::now();
+                match self.ws.prefill_moe(&p,&mixes) {
+                    Some(batch) => projected=batch,
+                    None => crate::npu::note_batch_error(),
+                }
+                if prof { eprintln!("HX_PREFILL_DSP layer={l} rows={} us={}",projected.len(),start.elapsed().as_micros()); }
+                t_moe+=start.elapsed();
+                crate::prof::add(&crate::prof::MOE_ROUTER,start);
+            }
+            let mut projected = projected.into_iter();
+            self.expert_layer(l)?;
+            let experts = self.expert_layers[l].as_ref().unwrap();
+            for ((res, mix2), inj2) in rows.iter_mut().zip(&mixes).zip(&injections) {
+                let _tmo=std::time::Instant::now();
+                let pre = match projected.next() {
+                    Some([logits,gate,up]) => MoePre {
+                        logits, gate:Some(gate), up:Some(up), next_logits:None
+                    },
+                    None => moe_router_pre(&self.ws,l,mix2,None)?,
+                };
+                let r = moe_block_pre(&self.ws, experts, l, mix2, self.cfg.n_expert,
+                    self.cfg.n_used, self.cfg.expert_ff, pre)?;
+                if let Some(pred) = self.predictor.as_mut() {
+                    pred.observe(l, &r.router_logits);
+                }
+                let combine=std::time::Instant::now();
+                Self::hc_combine(res, &r.output, inj2, hc, dm);
+                crate::prof::add(&crate::prof::HC_COMBINE, combine);
+                t_moe += _tmo.elapsed();
+            }
+        }
+        let res = rows.last().unwrap();
+        if prof { eprintln!("HX_CHUNK pos={pos} rows={} predict_us=0", ids.len()); }
+        // final hyper-connection head mixer (no inject) + output projection;
+        // skipped for intermediate prompt tokens where logits are discarded.
+        let mut logits = Vec::new();
+        if want_logits {
+            let _th = std::time::Instant::now();
+            let (cur, _inj) = self.hc_mix("output_hc", &res, None)?;
+            logits = self.ws.matvec("output.weight", &cur)?;
+            t_head += _th.elapsed();
+            crate::prof::add(&crate::prof::HEAD, _th);
+        }
+        if prof {
+            let t = |c: &std::sync::atomic::AtomicU64| crate::prof::take(c) as f64 / 1000.0;
+            eprintln!("HEXORA_P2 emb={:.1} ple={:.1} hc_norm={:.1} hc_inj={:.1} hc_down={:.1} hc_act={:.1} hc_up={:.1} hc_comb={:.1} ssm_proj={:.1} ssm_conv={:.1} ssm_delta={:.1} ssm_out={:.1} attn_proj={:.1} attn_core={:.1} attn_out={:.1} moe_router={:.1} moe_topk={:.1} moe_group={:.1} moe_shared={:.1} moe_rest={:.1} head={:.1} pred={:.1} hc_res={:.1}",
+                t(&crate::prof::EMB), t(&crate::prof::PLE), t(&crate::prof::HC_NORM), t(&crate::prof::HC_INJ),
+                t(&crate::prof::HC_DOWN), t(&crate::prof::HC_ACT), t(&crate::prof::HC_UP), t(&crate::prof::HC_COMB),
+                t(&crate::prof::SSM_PROJ), t(&crate::prof::SSM_CONV), t(&crate::prof::SSM_DELTA), t(&crate::prof::SSM_OUT),
+                t(&crate::prof::ATTN_PROJ), t(&crate::prof::ATTN_CORE), t(&crate::prof::ATTN_OUT),
+                t(&crate::prof::MOE_ROUTER), t(&crate::prof::MOE_TOPK), t(&crate::prof::MOE_GROUP),
+                t(&crate::prof::MOE_SHARED), t(&crate::prof::MOE_REST), t(&crate::prof::HEAD),
+                t(&crate::prof::PRED), t(&crate::prof::HC_COMBINE));
+            eprintln!("HX_PHASE pos={pos} emb={} ple={} hc1={} core={} hc2={} moe={} head={}",t_emb.as_micros(),t_ple.as_micros(),t_hc1.as_micros(),t_core.as_micros(),t_hc2.as_micros(),t_moe.as_micros(),t_head.as_micros());
+            eprintln!("HEXORA_PROF emb={}ms ple={}ms hc1={}ms core={}ms hc2={}ms moe={}ms head={}ms",
+                t_emb.as_millis(), t_ple.as_millis(), t_hc1.as_millis(), t_core.as_millis(),
+                t_hc2.as_millis(), t_moe.as_millis(), t_head.as_millis());
+        }
+        self.pos += ids.len();
+        Ok(logits)
+    }
+
     /// Forward a prompt: only the last token computes logits; earlier tokens
     /// advance state without running the output projection. Returns the last
     /// token's logits (empty only if `tokens` is empty).
     pub fn forward_tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if tokens.is_empty() { return Ok(Vec::new()); }
-        let last = tokens.len() - 1;
+        let width = std::env::var("HEXORA_PREFILL_BATCH").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 32);
+        self.prefill(tokens, width)
+    }
+
+    fn prefill(&mut self, tokens: &[u32], width: usize) -> Result<Vec<f32>, String> {
+        if tokens.len() > self.max_ctx.saturating_sub(self.pos) {
+            return Err("prompt exceeds remaining context".into());
+        }
+        // The current PLE history is shared by layers.
+        let width = if self.cfg.ple_layers.len() > 1 { 1 } else { width };
+        let mut chunks = tokens.chunks(width).peekable();
         let mut logits = Vec::new();
-        for (i, &id) in tokens.iter().enumerate() {
-            logits = self.forward_token_impl(id, i == last)?;
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            logits = if chunk.len()==1 {
+                self.forward_token_impl(chunk[0],last)?
+            } else {
+                self.forward_chunk(chunk,last)?
+            };
         }
         Ok(logits)
     }
@@ -530,3 +689,7 @@ impl Engine for Qwen4Engine {
     }
 }
 
+
+#[cfg(test)]
+#[path = "tests/fixtures/prefill_fixture.rs"]
+mod prefill_fixture;

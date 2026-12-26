@@ -30,6 +30,9 @@ def read(path, require, minimum):
     b,d,err,cpu=map(int,one(r"QWEN4_DENSE batches=(\d+) dma=(\d+) errors=(\d+) sensitive_cpu=(\d+)"))
     calls,fails,fb,regs,dense,df=map(int,one(r"QWEN4_NPU calls=(\d+) fails=(\d+) fallbacks=(\d+) dense_regs=(\d+) dense_calls=(\d+) dense_fails=(\d+)"))
     groups,ge=map(int,one(r"QWEN4_BANK groups=(\d+) errors=(\d+)"))
+    if "QWEN4_PRED " in s:
+        _,pe=map(int,one(r"QWEN4_PRED calls=(\d+) errors=(\d+)"))
+        check(pe==0,"predictor errors")
     check(not any((err,fails,fb,df,ge)),"error or fallback")
     check((batch=="true")==bool(b) and d==(b if dma=="true" else 0) and (dma=="false" or b>0),"batch/DMA not executed")
     if require: check(calls and dense and regs,"NPU not exercised")
@@ -38,14 +41,28 @@ def read(path, require, minimum):
     samples={}
     for kind,name,us in re.findall(r"^HX_(MATRIX|BATCH) names?=(\S+) .*?us=(\d+)(?: |$)",s,re.M):
         samples.setdefault((kind,name),[]).append(int(us))
-    if samples or phases:
+    if samples or phases or "HX_CHUNK " in s:
         check(audit=="true","instrumented timing")
         for (kind,name),values in sorted(samples.items(),key=lambda item:-sum(item[1])):
             print(kind,name,"all positions n",len(values),"sum_us",sum(values),"p95_us",sorted(values)[math.ceil(.95*len(values))-1])
-    if phases:
-        check(len(phases)==len(prompt)+len(steps) and all(int(k)==i for i,(k,_) in enumerate(phases)),"incomplete phase profile")
-        data=[dict(a.split("=") for a in line.split()) for _,line in phases[len(prompt):]]
-        print("decode mean us",{k:round(statistics.mean(int(d[k]) for d in data),2) for k in ("emb","ple","hc1","core","hc2","moe","head")})
+    if phases or "HX_CHUNK " in s:
+        chunks=re.findall(r"^HX_CHUNK pos=(\d+) rows=(\d+) predict_us=(\d+)$",s,re.M)
+        if "HX_CHUNK " in s:
+            check(len(chunks)==len(phases),"missing chunk profile")
+        cursor=0
+        data=[]
+        for i,(pos,line) in enumerate(phases):
+            start,rows,pred=map(int,chunks[i]) if chunks else (int(pos),1,0)
+            check(int(pos)==start==cursor and 1<=rows<=32,"invalid chunk profile")
+            if start>=len(prompt):
+                check(rows==1,"batched decode")
+                data.append(dict(a.split("=") for a in line.split()))
+                data[-1]["predict"]=pred
+            else:
+                check(start+rows<=len(prompt),"chunk crosses decode")
+            cursor+=rows
+        check(cursor==len(prompt)+len(steps) and len(data)==len(steps),"incomplete phase profile")
+        print("decode mean us",{k:round(statistics.mean(int(d[k]) for d in data),2) for k in ("emb","ple","hc1","core","hc2","moe","head","predict")})
     return (prompt,ids,eos,int(vocab),int(limit)),hashes,[float(v) for _,v in steps],audit,cpu
 
 def verify(folder,hashes,vocab):

@@ -6,7 +6,7 @@ s=(root/"npu/hexora_npu_client.c").read_text()
 a=s.index("#define HEX_DENSE_MAX")
 b=s.index("static void dense_flush_range",a)
 c=s.index("static float dense_f16",b)
-d=s.index("// Expert file pool",c)
+d=s.index("int hexora_client_hc_mix(",c)
 prefix=r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +52,6 @@ int main(void){
 """
 with tempfile.TemporaryDirectory() as td:
     p=Path(td)/"test.c"
-    p.write_text(prefix+s[a:b]+s[c:d]+suffix)
+    p.write_text(prefix+s[a:b]+s[c:d]+s[s.index("int hexora_client_dense_release(",d):s.index("// Expert file pool",d)]+suffix)
     subprocess.run(["cc","-O1","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(p),"-o",td+"/test"],check=True)
     subprocess.run([td+"/test"],check=True)
