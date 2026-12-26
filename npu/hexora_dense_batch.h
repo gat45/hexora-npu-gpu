@@ -7,10 +7,11 @@ typedef struct {
     uint8_t* mem;
     volatile uint32_t desc[4] __attribute__((aligned(128)));
 } HxTransfer;
-static int hx_open(HxTransfer* t,unsigned bytes) {
+static int hx_open(HxTransfer* t,unsigned bytes,int with_hmx) {
     compute_res_attr_t a;
     HAP_compute_res_attr_init(&a);
     HAP_compute_res_attr_set_vtcm_param_v2(&a,bytes,bytes,bytes);
+    if (with_hmx) HAP_compute_res_attr_set_hmx_param(&a,1);
     t->lease=HAP_compute_res_acquire(&a,1000);
     if (!t->lease) return 0;
     void* ptr=NULL;
@@ -33,9 +34,9 @@ static int g_hx_vtn = -1;
 static int hx_vt_init(void) {
     if (g_hx_vtn >= 0) return g_hx_vtn;
     g_hx_vtn = 0;
-    if (hx_open(&g_hx_vt[0], 2u*HX_HALF_BYTES)) {
+    if (hx_open(&g_hx_vt[0], 2u*HX_HALF_BYTES, 1)) {
         g_hx_vtn = 1;
-        if (hx_open(&g_hx_vt[1], 2u*HX_HALF_BYTES)) g_hx_vtn = 2;
+        if (hx_open(&g_hx_vt[1], 2u*HX_HALF_BYTES, 0)) g_hx_vtn = 2;
     }
     return g_hx_vtn;
 }

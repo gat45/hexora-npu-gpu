@@ -251,34 +251,29 @@ impl WeightStore {
         }
         let mut y = vec![0.0f32; rows];
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
-        // Spawn only for workloads large enough to amortize thread startup.
+        // Parallelise large CPU projections on the persistent pool (no thread
+        // spawn/join per matvec).  Rows are independent so bitwise results are
+        // unchanged; the pool caller participates as worker 0.
         let work = rows.saturating_mul(cols);
         if threads > 1 && work >= 262_144 && rows >= threads {
-            let per = rows.div_ceil(threads);
-            let mut err: Option<String> = None;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (ci, chunk) in y.chunks_mut(per).enumerate() {
-                    let start = ci * per;
-                    handles.push(scope.spawn(move || -> Result<(), String> {
-                        for (i, slot) in chunk.iter_mut().enumerate() {
-                            let r = start + i;
-                            let rb = &data[r * row_len..(r + 1) * row_len];
-                            *slot = row_dot(ty, rb, x).map_err(|e| format!("{name}[{r}]: {e}"))?;
-                        }
-                        Ok(())
-                    }));
-                }
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) if err.is_none() => err = Some(e),
-                        Err(_) if err.is_none() => err = Some(format!("{name}: worker panicked")),
-                        _ => {}
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let yp = y.as_mut_ptr() as usize;
+            let want = threads.min(rows);
+            crate::pool::run(want, |tid, nthr| {
+                let r0 = (rows as u64 * tid as u64 / nthr as u64) as usize;
+                let r1 = (rows as u64 * (tid as u64 + 1) / nthr as u64) as usize;
+                let out = yp as *mut f32;
+                for r in r0..r1 {
+                    let rb = &data[r * row_len..(r + 1) * row_len];
+                    match row_dot(ty, rb, x) {
+                        Ok(v) => unsafe { *out.add(r) = v; },
+                        Err(_) => { failed.store(true, std::sync::atomic::Ordering::Relaxed); return; }
                     }
                 }
             });
-            if let Some(e) = err { return Err(e); }
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(format!("{name}: CPU row_dot failed"));
+            }
             return Ok(y);
         }
         for r in 0..rows {

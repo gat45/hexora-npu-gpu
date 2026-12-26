@@ -706,6 +706,23 @@ int hexora_client_gdn_reset(void) {
     return 0;
 }
 
+int hexora_client_hmx_probe(const float* x, int k, const float* w, int n, float* y) {
+    if (!x || !w || !y || k < 32 || n < 32 || (k & 31) || (n & 31)) return -1;
+    if (g_h == 0 && hexora_client_open() != 0) return -2;
+    uint64_t woff = (128u + (uint64_t)k * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t yoff = (woff + (uint64_t)k * (uint64_t)n * 4u + 63u) & ~(uint64_t)63u;
+    uint64_t need = yoff + (uint64_t)n * 4u;
+    if (need > HEX_DQ_BYTES || dq_init() != 0) return -3;
+    uint8_t* buf = (uint8_t*)g_dqbuf;
+    memcpy(buf + 128u, x, (size_t)k * 4u);
+    memcpy(buf + woff, w, (size_t)k * (size_t)n * 4u);
+    uint8_t rsp[192];
+    if (dq_call(10u, (uint32_t)k, (uint32_t)n, (uint32_t)woff, (uint32_t)yoff,
+                (uint32_t)need, rsp) != 0) return -4;
+    memcpy(y, buf + yoff, (size_t)n * 4u);
+    return 0;
+}
+
 int hexora_client_math_probe(const float* in, int n, float* out) {
     if (!in || !out || n < 1 || n > 4096) return -1;
     if (g_h == 0 && hexora_client_open() != 0) return -2;

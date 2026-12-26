@@ -13,6 +13,7 @@
 #include <qurt_memory.h>
 #include <qurt.h>
 #include <qurt_hvx.h>
+#include <qurt_hmx.h>
 #include <math.h>
 
 #define HEXORA_NDENSE_MAP 4096
@@ -271,6 +272,30 @@ static int dense_matvec_q4_seq(const uint8_t* __restrict W, const Q8XBlock* __re
         __builtin_memcpy(y + (size_t)(ct + 1u) * 32u, o1, 32 * sizeof(float));
         __builtin_memcpy(y + (size_t)(ct + 2u) * 32u, o2, 32 * sizeof(float));
         __builtin_memcpy(y + (size_t)(ct + 3u) * 32u, o3, 32 * sizeof(float));
+    }
+    // Two 32-row tiles at once: the 512-row HC down projection gives each
+    // worker two row tiles, and a 2-tile unroll doubles the independent
+    // vrmpy chains instead of falling back to the single-tile loop.
+    for (; ct + 2u <= nct && (size_t)(ct + 2u) * 32u <= (size_t)rows; ct += 2u) {
+        HVX_Vector acc0 = Q6_V_vzero(), acc1 = Q6_V_vzero();
+        for (uint32 kt = 0; kt < nk; ++kt) {
+            const int8_t* q = qb[kt].q;
+            int32_t a0, b0, a1, b1, a2, b2, a3, b3;
+            __builtin_memcpy(&a0, q + 0, 4);  __builtin_memcpy(&b0, q + 4, 4);
+            __builtin_memcpy(&a1, q + 8, 4);  __builtin_memcpy(&b1, q + 12, 4);
+            __builtin_memcpy(&a2, q + 16, 4); __builtin_memcpy(&b2, q + 20, 4);
+            __builtin_memcpy(&a3, q + 24, 4); __builtin_memcpy(&b3, q + 28, 4);
+            HVX_Vector dsc = Q6_Vh_vsplat_R((int32_t)qb[kt].d_f16);
+            float sx = qb[kt].sum_x; int32_t sxb; __builtin_memcpy(&sxb, &sx, 4);
+            HVX_Vector sxv = Q6_V_vsplat_R(sxb);
+            const uint8_t* base_ct = W + ((size_t)ct * nk + kt) * 640u;
+            DENSE_Q4_STEP(base_ct, acc0);
+            DENSE_Q4_STEP(base_ct + (size_t)nk * 640u, acc1);
+        }
+        float __attribute__((aligned(128))) o0[32], o1[32];
+        *(HVX_Vector*)o0 = acc0; *(HVX_Vector*)o1 = acc1;
+        __builtin_memcpy(y + (size_t)(ct + 0u) * 32u, o0, 32 * sizeof(float));
+        __builtin_memcpy(y + (size_t)(ct + 1u) * 32u, o1, 32 * sizeof(float));
     }
     for (; ct < nct; ++ct) {
         HVX_Vector acc = Q6_V_vzero();
@@ -1444,6 +1469,82 @@ AEEResult __QAIC_IMPL(hexora_npu_dense_ffn576)(remote_handle64 h, uint32 slot, c
 #include <dspqueue.h>
 static dspqueue_t g_hxq = NULL;
 static volatile int g_hxq_run = 0;
+
+// ---- First HMX probe (own code): fp16 32x32 tiles in VTCM ----
+// Layout derived from the HMX tile contract (2048-byte tiles):
+//  activation tile: element(k, m) at fp16 index (m/2)*64 + k*2 + (m%2)
+//  weight tile:     element(k, n) at fp16 index k*32 + n
+//  output tile:     element(m, n) at fp16 index (m/2)*64 + n*2 + (m%2)
+// Only row m=0 is used here (single-token matvec).
+static int hx_hmx_probe_pack_run(const float* x, const float* w, float* y,
+                                 uint32_t k, uint32_t n) {
+    if (!x || !w || !y || k == 0 || n == 0 || (k & 31u) || (n & 31u)) return 0;
+    uint32_t ndot = k >> 5, ncol = n >> 5;
+    uint64_t act_bytes = (uint64_t)ndot * 2048u;
+    uint64_t wt_bytes = (uint64_t)ncol * ndot * 2048u;
+    uint64_t out_bytes = (uint64_t)ncol * 2048u;
+    uint64_t total = act_bytes + wt_bytes + out_bytes + 512u;
+    if (total > 1800u * 1024u) return 0;
+    if (hx_vt_init() < 1) return 0;
+    uint8_t* base = (uint8_t*)g_hx_vt[0].mem;
+    memset(base, 0, (size_t)total);
+    __fp16* act = (__fp16*)base;
+    __fp16* wt = (__fp16*)(base + act_bytes);
+    __fp16* out = (__fp16*)(base + act_bytes + wt_bytes);
+    uint8_t* scales = base + act_bytes + wt_bytes + out_bytes;
+    { uint32_t* sp = (uint32_t*)scales; for (int i = 0; i < 32; ++i) sp[i] = 0x00003c00u; }
+    for (uint32_t dt = 0; dt < ndot; ++dt) {
+        __fp16* tile = act + (size_t)dt * 1024u;
+        for (uint32_t kk = 0; kk < 32u; ++kk) tile[kk * 2u] = (__fp16)x[dt * 32u + kk];
+    }
+    for (uint32_t ct = 0; ct < ncol; ++ct) {
+        for (uint32_t dt = 0; dt < ndot; ++dt) {
+            __fp16* tile = wt + ((size_t)ct * ndot + dt) * 1024u;
+            for (uint32_t kk = 0; kk < 32u; ++kk) {
+                uint32_t gk = dt * 32u + kk;
+                for (uint32_t nn = 0; nn < 32u; ++nn)
+                    tile[(kk >> 1) * 64u + (nn << 1) + (kk & 1u)] =
+                        (__fp16)w[(size_t)(ct * 32u + nn) * k + gk];
+            }
+        }
+    }
+    unsigned lease = g_hx_vt[0].lease;
+    int lr = compute_resource_hmx_lock(lease);
+    if (lr != 0) return 0;
+    asm volatile("bias = mxmem2(%0)" :: "r"((unsigned int)(uintptr_t)scales) : "memory");
+    for (uint32_t ct = 0; ct < ncol; ++ct) {
+        __fp16* wt_base = wt + (size_t)ct * ndot * 1024u;
+        __fp16* out_tile = out + (size_t)ct * 1024u;
+        asm volatile("mxclracc.hf" ::: "memory");
+        uint32_t remain = ndot;
+        const __fp16* ap = act;
+        const __fp16* wp = wt_base;
+        while (remain > 0u) {
+            uint32_t chunk = remain > 32u ? 32u : remain;
+            uint32_t range = 2048u * chunk - 1u;
+            asm volatile(
+                "{\n"
+                "    activation.hf = mxmem(%0, %1):deep\n"
+                "    weight.hf = mxmem(%2, %1)\n"
+                "}\n"
+                :: "r"((unsigned int)(uintptr_t)ap),
+                   "r"(range),
+                   "r"((unsigned int)(uintptr_t)wp) : "memory");
+            ap += (size_t)chunk * 1024u;
+            wp += (size_t)chunk * 1024u;
+            remain -= chunk;
+        }
+        asm volatile("mxmem(%0, %1):after.hf = acc\n"
+            :: "r"((unsigned int)(uintptr_t)out_tile), "r"(0u) : "memory");
+    }
+    compute_resource_hmx_unlock(lease);
+    for (uint32_t ct = 0; ct < ncol; ++ct) {
+        __fp16* out_tile = out + (size_t)ct * 1024u;
+        for (uint32_t nn = 0; nn < 32u; ++nn)
+            y[ct * 32u + nn] = (float)out_tile[nn * 2u];
+    }
+    return 1;
+}
 static volatile int g_hxq_stop = 0;
 static volatile uint64_t g_hxq_id = 0;
 static qurt_thread_t g_hxq_tid;
@@ -1618,6 +1719,14 @@ op4_done: ;
                 } else if (op == 7u) { // exact attention layer: a=layer, b=subcmd
                     if (bp && a < 64u) {
                         status = hx_attn_op(a, b, bp, buf.size) ? 1u : 0u;
+                    }
+                } else if (op == 10u) { // HMX fp16 probe: a=K, b=N, c=woff, d=yoff
+                    if (a >= 32u && b >= 32u && (a & 31u) == 0u && (b & 31u) == 0u &&
+                        (c & 3u) == 0u && (d & 3u) == 0u && c >= 128u && d >= c &&
+                        (uint64_t)c + (uint64_t)a * (uint64_t)b * 4u <= buf.size &&
+                        (uint64_t)d + (uint64_t)b * 4u <= buf.size) {
+                        status = hx_hmx_probe_pack_run((const float*)(bp + 128u),
+                            (const float*)(bp + c), (float*)(bp + d), a, b) ? 1u : 0u;
                     }
                 } else if (op == 9u) { // math probe: n floats -> 4 outputs each
                     const uint32_t xoff = 128u, yoff = 65664u;

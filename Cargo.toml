@@ -41,5 +41,9 @@ path = "src/bin/qsa_long_probe.rs"
 name = "dsp_math"
 path = "src/bin/dsp_math.rs"
 
+[[bin]]
+name = "hmx_probe"
+path = "src/bin/hmx_probe.rs"
+
 
 
