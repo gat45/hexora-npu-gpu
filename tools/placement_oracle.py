@@ -174,7 +174,7 @@ def solve_milp_hardware(groups, sizes, budget, hw, timeout_s=20):
              options={"time_limit": timeout_s, "mip_rel_gap": 0.0})
     out = {"status": "optimal_solver" if r.status == 0 else
            "limit" if r.status == 1 else "solver_failure",
-           "solver_status": int(r.status), "costs": costs}
+           "solver_status": int(r.status), "costs": {str(k): v for k, v in costs.items()}}
     if r.x is not None:
         plan = [[keys[j] for j in range(K) if r.x[t * K + j] > .5] for t in range(T)]
         out["plan"] = plan
