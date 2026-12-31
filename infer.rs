@@ -48,7 +48,7 @@ impl ModelConfig {
         let rope_theta = g.get(&format!("{arch}.rope.freq_base")).and_then(|v| v.as_f64()).unwrap_or(10000.0) as f32;
         let rms_eps = g.get(&format!("{arch}.attention.layer_norm_rms_epsilon")).and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
         let context_length = g.u64(&format!("{arch}.context_length")).unwrap_or(2048) as usize;
-        if n_head == 0 || n_head_kv == 0 || head_dim == 0 || n_embd != n_head * head_dim {
+        if n_head == 0 || n_head_kv == 0 || head_dim == 0 || head_dim % 2 != 0 || n_head % n_head_kv != 0 || n_head.checked_mul(head_dim) != Some(n_embd) {
             return Err(format!("unsupported attention config heads={n_head} kv={n_head_kv} head_dim={head_dim} embd={n_embd}"));
         }
         Ok(Self { arch, n_layer, n_embd, n_head, n_head_kv, head_dim, n_ff, n_vocab, rope_theta, rms_eps, context_length })
@@ -157,16 +157,32 @@ impl Model {
         out
     }
 
-    fn rope(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
+    fn attention_weights(x: &mut [f32], bias: Option<&Tensor>, norm: Option<&Tensor>,
+                         width: usize, eps: f32) -> Result<(), String> {
+        if let Some(b)=bias {
+            if b.data.len()!=x.len() { return Err("invalid attention bias".into()); }
+            for (v,w) in x.iter_mut().zip(&b.data) { *v+=w; }
+        }
+        if let Some(w)=norm {
+            if w.data.len()!=width { return Err("invalid attention head norm".into()); }
+            for head in x.chunks_exact_mut(width) {
+                let normalized=Self::rms_norm(head,Some(w),eps);
+                head.copy_from_slice(&normalized);
+            }
+        }
+        Ok(())
+    }
+
+    fn rope(x: &mut [f32], head_dim: usize, pos: usize, theta: f32, adjacent: bool) {
         let half = head_dim / 2;
         for i in 0..half {
             let freq = 1.0f32 / theta.powf((2 * i) as f32 / head_dim as f32);
             let angle = pos as f32 * freq;
             let (s, c) = angle.sin_cos();
-            let a = x[i];
-            let b = x[i + half];
-            x[i] = a * c - b * s;
-            x[i + half] = a * s + b * c;
+            let (j,k)=if adjacent {(2*i,2*i+1)} else {(i,i+half)};
+            let (a,b)=(x[j],x[k]);
+            x[j]=a*c-b*s;
+            x[k]=a*s+b*c;
         }
     }
 
@@ -201,18 +217,23 @@ impl Model {
             let xn = Self::rms_norm(&x, Some(norm_w), cfg.rms_eps);
             let q = self.matvec(&format!("{prefix}.attn_q.weight"), &xn)?;
             let mut k = self.matvec(&format!("{prefix}.attn_k.weight"), &xn)?;
-            let v = self.matvec(&format!("{prefix}.attn_v.weight"), &xn)?;
+            let mut v = self.matvec(&format!("{prefix}.attn_v.weight"), &xn)?;
             if q.len() != cfg.n_embd || k.len() != kv_dim || v.len() != kv_dim {
                 return Err(format!("layer {layer}: attention projection shape mismatch q={} k={} v={} expected {} {}", q.len(), k.len(), v.len(), cfg.n_embd, kv_dim));
             }
             let mut q = q;
+            for (name,values) in [("q",&mut q),("k",&mut k),("v",&mut v)] {
+                let bias=self.tensors.get(&format!("{prefix}.attn_{name}.bias"));
+                let norm=self.tensors.get(&format!("{prefix}.attn_{name}_norm.weight"));
+                Self::attention_weights(values,bias,norm,cfg.head_dim,cfg.rms_eps)?;
+            }
             for h in 0..cfg.n_head {
                 let off = h * cfg.head_dim;
-                Self::rope(&mut q[off..off + cfg.head_dim], cfg.head_dim, pos, cfg.rope_theta);
+                Self::rope(&mut q[off..off + cfg.head_dim], cfg.head_dim, pos, cfg.rope_theta, cfg.arch=="llama");
             }
             for h in 0..cfg.n_head_kv {
                 let off = h * cfg.head_dim;
-                Self::rope(&mut k[off..off + cfg.head_dim], cfg.head_dim, pos, cfg.rope_theta);
+                Self::rope(&mut k[off..off + cfg.head_dim], cfg.head_dim, pos, cfg.rope_theta, cfg.arch=="llama");
             }
             // append to cache
             {
@@ -516,4 +537,20 @@ mod tests {
         assert!(out1.len() <= 4);
         let _ = std::fs::remove_file(&p);
     }
+}
+
+
+#[test]
+fn hx55_attention_weights_and_rope() {
+    let mut x=[1.,0.,0.,0.];
+    let mut y=x;
+    Model::rope(&mut x,4,1,10000.,true);
+    Model::rope(&mut y,4,1,10000.,false);
+    assert_eq!(x[1],1f32.sin());
+    assert_eq!(y[2],x[1]);
+    let b=Tensor{dims:vec![4],data:vec![0.,1.,0.,2.]};
+    let w=Tensor{dims:vec![2],data:vec![2.,1.]};
+    let mut v=[1.,0.,2.,0.];
+    Model::attention_weights(&mut v,Some(&b),Some(&w),2,0.).unwrap();
+    assert_eq!(v,[2.,1.,2.,1.]);
 }

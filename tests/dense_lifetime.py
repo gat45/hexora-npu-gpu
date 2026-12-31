@@ -52,6 +52,6 @@ int main(void){
 """
 with tempfile.TemporaryDirectory() as td:
     p=Path(td)/"test.c"
-    p.write_text(prefix+s[a:b]+s[c:d]+suffix)
+    p.write_text(prefix+s[a:b]+s[c:s.index("int hexora_client_hc_mix(",c)]+s[s.index("int hexora_client_dense_release(int handle) {",c):d]+suffix)
     subprocess.run(["cc","-O1","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(p),"-o",td+"/test"],check=True)
     subprocess.run([td+"/test"],check=True)

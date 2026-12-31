@@ -50,16 +50,16 @@ pub struct GraphBatch {
 
 /// Assigns each op a topological level (dependencies before dependants).
 pub fn schedule(ops: &[OpDesc]) -> Vec<Vec<u32>> {
-    let mut level: HashMap<u32, usize> = HashMap::new();
-    for op in ops {
-        let prev = op.inputs.iter().filter_map(|i| level.get(i).copied()).max();
-        let l = prev.map_or(0, |p| p + 1);
-        level.insert(op.id, l);
-    }
-    let max_l = level.values().copied().max().unwrap_or(0);
-    let mut levels = vec![Vec::new(); max_l + 1];
-    for op in ops {
-        if let Some(&l) = level.get(&op.id) { levels[l].push(op.id); }
+    let mut levels = Vec::new();
+    let mut ready = std::collections::HashSet::new();
+    let ids: std::collections::HashSet<_> = ops.iter().map(|op|op.id).collect();
+    if ids.len()!=ops.len() { return levels; }
+    while ready.len()<ops.len() {
+        let next: Vec<_> = ops.iter().filter(|op| !ready.contains(&op.id) &&
+            op.inputs.iter().all(|i| ready.contains(i))).map(|op|op.id).collect();
+        if next.is_empty() { break; } // missing input or cycle: do not run dependants
+        ready.extend(next.iter().copied());
+        levels.push(next);
     }
     levels
 }
@@ -71,18 +71,20 @@ pub fn group_batches(ops: &[OpDesc], max_bytes: u64, max_ops: usize) -> Vec<Grap
     let levels = schedule(ops);
     let by_id: HashMap<u32, &OpDesc> = ops.iter().map(|o| (o.id, o)).collect();
     let mut batches = Vec::new();
+    let mut admitted = std::collections::HashSet::new();
     for level in levels {
         let mut cur = GraphBatch { ops: Vec::new(), input_bytes: 0, estimated_us: 0 };
         for id in level {
             let Some(op) = by_id.get(&id) else { continue };
             let bytes = op.output_bytes;
-            if bytes > max_bytes { continue; }
-            if !cur.ops.is_empty() && (cur.input_bytes + bytes > max_bytes || cur.ops.len() >= max_ops) {
+            if bytes > max_bytes || !op.inputs.iter().all(|i| admitted.contains(i)) { continue; }
+            if !cur.ops.is_empty() && (bytes > max_bytes - cur.input_bytes || cur.ops.len() >= max_ops) {
                 batches.push(std::mem::replace(&mut cur, GraphBatch { ops: Vec::new(), input_bytes: 0, estimated_us: 0 }));
             }
+            admitted.insert(id);
             cur.ops.push(id);
             cur.input_bytes += bytes;
-            cur.estimated_us += op.estimated_us.max(0.0).round() as u64;
+            cur.estimated_us = cur.estimated_us.saturating_add(op.estimated_us.max(0.0).round() as u64);
         }
         if !cur.ops.is_empty() { batches.push(cur); }
     }
@@ -99,7 +101,7 @@ impl GraphCache {
     pub fn signature(ops: &[OpDesc]) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         for op in ops {
-            for b in [op.id as u64, op.kind.code(), op.output_bytes] {
+            for b in [op.id as u64, op.kind.code(), op.output_bytes, op.inputs.len() as u64, op.estimated_us.to_bits() as u64] {
                 h ^= b;
                 h = h.wrapping_mul(0x100000001b3);
             }
@@ -140,10 +142,10 @@ mod tests {
         assert_eq!(levels, vec![vec![1, 2], vec![3], vec![4]]);
         let batches = group_batches(&ops, 150, 8);
         // op 3 (200 bytes) exceeds the 150-byte budget: refused, never batched alone
-        assert_eq!(batches.len(), 3);
+        assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].ops, vec![1]);
         assert_eq!(batches[1].ops, vec![2]);
-        assert_eq!(batches[2].ops, vec![4]);
+        assert!(batches.iter().all(|b| !b.ops.contains(&4)));
         assert!(batches.iter().all(|b| !b.ops.contains(&3)));
         // zero limits refuse all work
         assert!(group_batches(&ops, 150, 0).is_empty());
@@ -151,8 +153,8 @@ mod tests {
         let mut gc = GraphCache::default();
         let n1 = gc.get_or_compile(&ops, 150, 8).len();
         let n2 = gc.get_or_compile(&ops, 150, 8).len();
-        assert_eq!(n1, 3);
-        assert_eq!(n2, 3);
+        assert_eq!(n1, 2);
+        assert_eq!(n2, 2);
         // same graph with a larger budget must give a distinct plan, not reuse the cached one
         let n3 = gc.get_or_compile(&ops, 1000, 8).len();
         assert_eq!(n3, 3);

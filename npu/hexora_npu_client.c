@@ -110,7 +110,7 @@ fail:
     return -1;
 }
 
-static void dq_shutdown(void) {
+static int dq_shutdown(void) {
     if (dspqueue_enabled() && g_dq_calls) {
         fprintf(stderr, "HEXORA_DSPQUEUE calls=%llu ok=%llu failed=%llu batch=%llu/%llums matvec=%llu/%llums grp=%llu/%llums\n",
             (unsigned long long)g_dq_calls, (unsigned long long)g_dq_ok,
@@ -120,16 +120,18 @@ static void dq_shutdown(void) {
             (unsigned long long)g_dq_nops[2], (unsigned long long)(g_dq_ns[2]/1000000ull));
     }
     if (g_dq_state == 1) {
-        (void)hexora_npu_queue_stop(g_h);
+        if (hexora_npu_queue_stop(g_h)) return -1;
+        g_dq_state = -1;
         usleep(30000);
     }
     if (g_dqbuf) {
-        if (g_dqfd >= 0) (void)fastrpc_munmap(g_domain, g_dqfd, g_dqbuf, HEX_DQ_BYTES);
+        if (g_dqfd >= 0 && fastrpc_munmap(g_domain, g_dqfd, g_dqbuf, HEX_DQ_BYTES)) return -1;
         rpcmem_free(g_dqbuf);
     }
     g_dqbuf = NULL; g_dqfd = -1; g_dqsize = 0;
     if (g_dq) { (void)dspqueue_close(g_dq); g_dq = NULL; }
     g_dq_state = 0;
+    return 0;
 }
 
 /* Submit one 32-byte request message referencing g_dqbuf and wait for the
@@ -183,7 +185,7 @@ static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
 
 int hexora_client_close(void) {
     if (g_h != 0) {
-        dq_shutdown();
+        if (dq_shutdown()) return -1;
         if (!dense_release_all()) {
             fprintf(stderr, "HEXORA_DENSE: close postponed; live mapping\n");
             return -1;
@@ -192,7 +194,7 @@ int hexora_client_close(void) {
             fprintf(stderr, "HEXORA_EXPERT: close postponed; live mapping\n");
             return -1;
         }
-        hexora_npu_close(g_h);
+        if (hexora_npu_close(g_h)) return -1;
         g_h = 0;
         g_open_rc = -1;
     }

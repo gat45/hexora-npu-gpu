@@ -1,11 +1,11 @@
 # moteur — moteur d’inférence réécrit proprement (clean-room)
 
-Réécriture Rust autonome (sans dépendance externe) du cœur d’un moteur d’inférence
+Réécriture Rust (serde_json pour le serveur HTTP) du cœur d’un moteur d’inférence
 pour modèles MoE/transformers, dans le cadre de ToRc/Hexora. **Aucun code MobiInfer
 n’est copié** : les structures, API et algorithmes sont réimplémentés à partir des
 observations (APK, désassemblage, documentation publique).
 
-## Modules (`src/`)
+## Modules (racine et `bin/`)
 
 | Module | Rôle |
 | --- | --- |
@@ -31,7 +31,7 @@ observations (APK, désassemblage, documentation publique).
 
 ## Ce qui fonctionne et est testé
 
-- **26 tests unitaires** (`cargo test --offline`) : contrôleurs, GGUF, quant (dont
+- **Tests unitaires** (`cargo test --offline`) : contrôleurs, GGUF, quant (dont
   blocs Q4_K/Q6_K et `row_dot` direct), tokenizer round-trip, forward dense,
   DeltaNet, hyper-connections, PLE, attention/RoPE.
 - `qwen4_run` exécuté sur le CPH2747 : **forward complet 40 couches qwen4exp**
@@ -62,7 +62,10 @@ observations (APK, désassemblage, documentation publique).
 ## Commandes
 
 ```sh
-cargo test --offline
+cargo fetch --locked
+cargo build --locked --offline
+cargo test --locked --offline
+cargo run --locked --offline --bin selftest
 cargo run --offline --release --bin moteur_infer -- model.gguf "Bonjour" 32 0.0
 cargo run --offline --release --bin qwen_probe -- model.gguf --experts <dir>
 cargo run --offline --release --bin qwen4_run -- model.gguf <dir> --chat --prompt "Bonjour" --max-new 4

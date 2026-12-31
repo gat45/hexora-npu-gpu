@@ -6,7 +6,7 @@ build = "build.rs"
 autobins = false
 
 [lib]
-path = "src/lib.rs"
+path = "lib.rs"
 
 [features]
 default = ["native-q4"]
@@ -14,36 +14,39 @@ native-q4 = []
 
 [[bin]]
 name = "moteur_infer"
-path = "src/bin/moteur_infer.rs"
+path = "bin/moteur_infer.rs"
 [[bin]]
 name = "qwen4_run"
-path = "src/bin/qwen4_run.rs"
+path = "bin/qwen4_run.rs"
 [[bin]]
 name = "qwen4_serve"
-path = "src/bin/qwen4_serve.rs"
+path = "bin/qwen4_serve.rs"
 [[bin]]
 name = "qwen_probe"
-path = "src/bin/qwen_probe.rs"
+path = "bin/qwen_probe.rs"
 [[bin]]
 name = "selftest"
-path = "src/bin/selftest.rs"
+path = "bin/selftest.rs"
 [[bin]]
 name = "stream_probe"
-path = "src/bin/stream_probe.rs"
+path = "bin/stream_probe.rs"
 [[bin]]
 name = "q4_tiled_ref"
-path = "src/bin/q4_tiled_ref.rs"
+path = "bin/q4_tiled_ref.rs"
 [[bin]]
 name = "qsa_long_probe"
-path = "src/bin/qsa_long_probe.rs"
+path = "bin/qsa_long_probe.rs"
 
 [[bin]]
 name = "dsp_math"
-path = "src/bin/dsp_math.rs"
+path = "bin/dsp_math.rs"
 
 [[bin]]
 name = "hmx_probe"
-path = "src/bin/hmx_probe.rs"
+path = "bin/hmx_probe.rs"
 
 
 
+
+[dependencies]
+serde_json = "1"

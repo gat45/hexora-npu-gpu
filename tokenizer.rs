@@ -294,6 +294,10 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
             let Some(t) = self.tokens.get(id as usize) else { continue; };
@@ -307,7 +311,7 @@ impl Tokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 
     pub fn chatml(system: Option<&str>, user: &str) -> String {

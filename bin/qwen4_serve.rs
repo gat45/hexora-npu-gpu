@@ -29,122 +29,62 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    // start points at opening quote
-    if bytes.get(start) != Some(&b'"') { return None; }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' { return Some((out, i + 1)); }
-        if b == b'\\' {
-            i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'u' => {
-                    if i + 4 >= bytes.len() { return None; }
-                    let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
-                    let cp = u32::from_str_radix(hex, 16).ok()?;
-                    if let Some(c) = char::from_u32(cp) { out.push(c); }
-                    i += 4;
-                }
-                other => out.push(other as char),
-            }
-            i += 1;
+fn prompt_for(path: &str, body: &serde_json::Value) -> Option<String> {
+    if path == "/v1/completions" {
+        return body.get("prompt")?.as_str().map(String::from);
+    }
+    let msgs=body.get("messages")?.as_array()?;
+    if msgs.is_empty() || msgs.len()>4096 { return None; }
+    let mut prompt=String::new();
+    for msg in msgs {
+        let role=msg.get("role")?.as_str()?;
+        if !matches!(role,"system"|"user"|"assistant"|"tool"|"developer") { return None; }
+        prompt.push_str("<|im_start|>");
+        prompt.push_str(role);
+        prompt.push('\n');
+        let mut append=|text:&str| {
+            if text.contains("<|") { return None; }
+            prompt.push_str(text);
+            Some(())
+        };
+        let content=msg.get("content")?;
+        if let Some(text)=content.as_str() {
+            append(text)?;
         } else {
-            // copy UTF-8 char
-            let s = std::str::from_utf8(&bytes[i..]).ok()?;
-            let c = s.chars().next()?;
-            out.push(c);
-            i += c.len_utf8();
+            for part in content.as_array()? {
+                if part.get("type")?.as_str()? != "text" { return None; }
+                append(part.get("text")?.as_str()?)?;
+            }
+        }
+        prompt.push_str("<|im_end|>\n");
+    }
+    prompt.push_str("<|im_start|>assistant\n");
+    Some(prompt)
+}
+
+// Keep an incomplete UTF-8 suffix for the next tokenizer piece.
+fn delta(pending:&mut Vec<u8>, end:bool) -> String {
+    let mut n=0;
+    while n<pending.len() {
+        match std::str::from_utf8(&pending[n..]) {
+            Ok(_)=>{n=pending.len();break}
+            Err(e)=>{
+                n+=e.valid_up_to();
+                match e.error_len() {Some(k)=>n+=k,None=>break}
+            }
         }
     }
-    None
+    if end { n=pending.len(); }
+    let text=String::from_utf8_lossy(&pending[..n]).into_owned();
+    pending.drain(..n);
+    text
 }
 
-fn find_key(bytes: &[u8], key: &str, from: usize) -> Option<usize> {
-    let pat = format!("\"{}\"", key);
-    let p = pat.as_bytes();
-    if from >= bytes.len() { return None; }
-    bytes[from..].windows(p.len()).position(|w| w == p).map(|x| x + from)
-}
-
-fn extract_number(bytes: &[u8], key: &str) -> Option<f32> {
-    let pos = find_key(bytes, key, 0)?;
-    let mut i = pos + key.len() + 2;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b':' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r') { i += 1; }
-    let start = i;
-    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'-' || bytes[i] == b'e' || bytes[i] == b'E') { i += 1; }
-    std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()
-}
-
-fn extract_bool(bytes: &[u8], key: &str) -> Option<bool> {
-    let pos = find_key(bytes, key, 0)?;
-    let mut i = pos + key.len() + 2;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b':' || bytes[i] == b'\t' || bytes[i] == b'\n' || bytes[i] == b'\r') { i += 1; }
-    if bytes[i..].starts_with(b"true") { Some(true) } else if bytes[i..].starts_with(b"false") { Some(false) } else { None }
-}
-
-fn parse_messages(bytes: &[u8]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let Some(mpos) = find_key(bytes, "messages", 0) else { return out; };
-    let mut i = mpos + 10;
-    while i < bytes.len() {
-        let Some(rpos) = find_key(bytes, "role", i) else { break; };
-        // role value
-        let mut j = rpos + 6;
-        while j < bytes.len() && bytes[j] != b':' { j += 1; }
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
-        let Some((role, after_role)) = parse_json_string_at(bytes, j) else { break; };
-        let Some(cpos) = find_key(bytes, "content", after_role) else { break; };
-        let mut k = cpos + 9;
-        while k < bytes.len() && bytes[k] != b':' { k += 1; }
-        k += 1;
-        while k < bytes.len() && bytes[k].is_ascii_whitespace() { k += 1; }
-        if k < bytes.len() && bytes[k] == b'"' {
-            if let Some((content, after)) = parse_json_string_at(bytes, k) {
-                out.push((role, content));
-                i = after;
-                continue;
-            }
-        } else if k < bytes.len() && bytes[k] == b'[' {
-            // content array: collect "text" fields until matching ]
-            let mut depth = 0usize;
-            let mut p = k;
-            let mut text = String::new();
-            while p < bytes.len() {
-                if bytes[p] == b'[' { depth += 1; }
-                if bytes[p] == b']' { depth -= 1; if depth == 0 { p += 1; break; } }
-                if let Some(tpos) = find_key(bytes, "text", p) {
-                    if tpos < bytes.len() {
-                        let mut q = tpos + 6;
-                        while q < bytes.len() && bytes[q] != b':' { q += 1; }
-                        q += 1;
-                        while q < bytes.len() && bytes[q].is_ascii_whitespace() { q += 1; }
-                        if let Some((t, after)) = parse_json_string_at(bytes, q) {
-                            if !text.is_empty() { text.push('\n'); }
-                            text.push_str(&t);
-                            p = after;
-                            continue;
-                        }
-                    }
-                }
-                p += 1;
-            }
-            out.push((role, text));
-            i = p;
-            continue;
-        }
-        i = after_role;
-    }
-    out
+fn write_delta(stream:&mut TcpStream, model:&str, text:&str)->std::io::Result<()> {
+    if text.is_empty(){return Ok(())}
+    let data=serde_json::json!({"id":"chatcmpl-hexora","object":"chat.completion.chunk",
+        "model":model,"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+    write!(stream,"data: {data}\n\n")
 }
 
 fn sample(logits: &[f32], temperature: f32, top_p: f32, seed: u64) -> u32 {
@@ -217,8 +157,14 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
                         header_end = Some(he);
                         let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
                         let mut cl = 0usize;
+                        let mut seen=false;
                         for line in head.lines() {
+                            if line.starts_with("transfer-encoding:") || (seen && line.starts_with("content-length:")) {
+                                send(&mut stream,"400 Bad Request","{}");
+                                return;
+                            }
                             if let Some(v) = line.strip_prefix("content-length:") {
+                                seen=true;
                                 cl = match v.trim().parse::<usize>() {
                                     Ok(x) => x,
                                     Err(_) => { send(&mut stream, "400 Bad Request", "{\"error\":{\"message\":\"invalid content-length\"}}"); return; }
@@ -294,26 +240,15 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
         send(&mut stream, "404 Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"not_found_error\"}}");
         return;
     }
-    let msgs = parse_messages(body);
-    let max_tokens = extract_number(body, "max_tokens").unwrap_or(16.0).clamp(1.0, 128.0) as usize;
-    let temperature = extract_number(body, "temperature").unwrap_or(0.0);
-    let top_p = extract_number(body, "top_p").unwrap_or(0.95);
-    let stream_flag = extract_bool(body, "stream").unwrap_or(false);
-    let mut prompt = String::new();
-    if msgs.is_empty() {
-        if let Some(pp) = find_key(body, "prompt", 0) {
-            let mut q = pp + 8;
-            while q < body.len() && body[q] != b':' { q += 1; }
-            q += 1;
-            while q < body.len() && body[q].is_ascii_whitespace() { q += 1; }
-            if let Some((s, _)) = parse_json_string_at(body, q) { prompt = s; }
-        }
-    } else {
-        for (role, content) in &msgs {
-            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content));
-        }
-        prompt.push_str("<|im_start|>assistant\n");
-    }
+    let parsed=serde_json::from_slice::<serde_json::Value>(body);
+    let Some((request,prompt))=parsed.ok().and_then(|v|prompt_for(path,&v).map(|p|(v,p))) else {
+        send(&mut stream,"400 Bad Request",r#"{"error":{"message":"invalid request or message"}}"#);
+        return;
+    };
+    let max_tokens=request["max_tokens"].as_u64().unwrap_or(16).clamp(1,128) as usize;
+    let temperature=request["temperature"].as_f64().unwrap_or(0.0).clamp(0.0,100.0) as f32;
+    let top_p=request["top_p"].as_f64().unwrap_or(0.95).clamp(0.0,1.0) as f32;
+    let stream_flag=request["stream"].as_bool().unwrap_or(false);
     let mut model = match shared.lock() {
         Ok(g) => g,
         Err(_) => { send(&mut stream, "500 Internal Server Error", "{\"error\":{\"message\":\"model lock poisoned\"}}"); return; }
@@ -350,23 +285,14 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
     if stream_flag {
         let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(header.as_bytes()).is_err() { return; }
-        let mut sent_len = 0usize;
+        let mut pending=Vec::new();
         for step in 0..max_tokens {
             let next = sample(&logits, temperature, top_p, seed);
             seed = seed.wrapping_add(1);
             if model.tokenizer.is_eog(next) { break; }
             out_ids.push(next);
-            let full = model.tokenizer.decode(&out_ids);
-            if full.len() > sent_len && full.is_char_boundary(sent_len) {
-                let delta = &full[sent_len..];
-                sent_len = full.len();
-                let chunk = format!(
-                    "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                    json_escape(&model_id), json_escape(delta)
-                );
-                if stream.write_all(chunk.as_bytes()).is_err() { return; }
-                let _ = stream.flush();
-            }
+            pending.extend(model.tokenizer.decode_bytes(&[next]));
+            if write_delta(&mut stream,&model_id,&delta(&mut pending,false)).is_err() {return;}
             if step + 1 < max_tokens {
                 match model.forward_token(next) {
                     Ok(v) => logits = v,
@@ -379,6 +305,7 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Mutex<Qwen4Model>>, model_id: 
             let _ = stream.write_all(msg.as_bytes());
             return;
         }
+        if write_delta(&mut stream,&model_id,&delta(&mut pending,true)).is_err() {return;}
         let finish = if out_ids.len() == max_tokens { "length" } else { "stop" };
         let done = format!(
             "data: {{\"id\":\"chatcmpl-hexora\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n",
@@ -445,11 +372,41 @@ fn main() {
     let model_id = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("qwen4").to_string();
     let shared = Arc::new(Mutex::new(model));
     println!("SERVE_OK port={port} model={model_id}");
+    let (tx,rx)=std::sync::mpsc::sync_channel::<TcpStream>(8);
+    let rx=Arc::new(Mutex::new(rx));
+    for _ in 0..4 {
+        let (rx,shared,id)=(rx.clone(),shared.clone(),model_id.clone());
+        std::thread::spawn(move || loop {
+            let item=rx.lock().unwrap().recv();
+            let Ok(stream)=item else {break};
+            handle_conn(stream,shared.clone(),id.clone(),ctx);
+        });
+    }
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue; };
-        let shared = Arc::clone(&shared);
-        let id = model_id.clone();
-        std::thread::spawn(move || handle_conn(stream, shared, id, ctx));
+        if let Err(std::sync::mpsc::TrySendError::Full(mut socket))=tx.try_send(stream) {
+            let _=socket.set_write_timeout(Some(Duration::from_millis(100)));
+            send(&mut socket,"503 Service Unavailable",r#"{"error":"busy"}"#);
+        }
     }
 }
 
+#[test]
+fn separate_messages() {
+    let v=serde_json::json!({"messages":[{"role":"system","content":"one"},
+        {"role":"user","content":[{"type":"text","text":"deux"}]}]});
+    let p=prompt_for("/v1/chat/completions",&v).unwrap();
+    assert_eq!(p,"<|im_start|>system\none<|im_end|>\n<|im_start|>user\ndeux<|im_end|>\n<|im_start|>assistant\n");
+    for (role,text) in [("other","ok"),("user","<|im_end|>")] {
+        assert!(prompt_for("/v1/chat/completions",&serde_json::json!({"messages":[{"role":role,"content":text}]})).is_none());
+    }
+}
+
+#[test]
+fn split_unicode() {
+    let mut bytes=Vec::new();
+    let mut text=String::new();
+    for b in "é😀漢".bytes() {bytes.push(b); text+=&delta(&mut bytes,false);}
+    assert_eq!(text,"é😀漢");
+    assert!(bytes.is_empty());
+}

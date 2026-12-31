@@ -3,6 +3,7 @@
 // Runs ping, correctness of tiled Q4_0 matvec + expert FFN against the Rust
 // CPU reference, and measures throughput over several calls.
 #include <math.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,8 +83,9 @@ int main(int argc, char **argv) {
         uint32_t ne0 = 64, ne1 = 32, nk = 2;
         size_t nb = (size_t)ne0 * ne1 / 32 * 18;
         uint8_t *W = (uint8_t *)aligned_alloc(128, ((nb + 127) / 128) * 128);
-        float *xx = (float *)aligned_alloc(128, 128);
+        float *xx = (float *)aligned_alloc(128, ne0 * sizeof(float));
         float *yy = (float *)aligned_alloc(128, 128);
+        if (!W || !xx || !yy) return 4;
         memset(W, 0, ((nb + 127) / 128) * 128);
         for (uint32_t kt = 0; kt < nk; ++kt) {
             uint8_t *tile = W + (size_t)kt * 576;
@@ -140,12 +142,17 @@ int main(int argc, char **argv) {
         float *x = (float *)read_file(argv[2], &xlen);
         float *yref = (float *)read_file(argv[3], &ylen);
         if (!w || !x || !yref) return 4;
+        if (!embd || !ff || embd % 32 || ff % 32 || wlen > INT_MAX ||
+            (uint64_t)embd*ff/32 > INT_MAX/54u ||
+            wlen < (uint64_t)embd*ff/32*54 || xlen < (uint64_t)embd*sizeof(float) ||
+            ylen < (uint64_t)embd*sizeof(float)) return 4;
         uint32_t nk = embd / 32;
         size_t bpt = (size_t)embd * ff / 32 * 18;
         printf("LOAD w=%zu x=%zu yref=%zu embd=%u ff=%u bpt=%zu\n", wlen, xlen, ylen, embd, ff, bpt);
 
         // --- single tiled matvec on gate tensor: y[ff] ---
-        float *y = (float *)calloc(ff, sizeof(float));
+        float *y = (float *)calloc(embd > ff ? embd : ff, sizeof(float));
+        if (!y) return 4;
         int rc = hexora_npu_tiled_matvec(h, w, (int)wlen, x, (int)(embd), y, (int)ff, embd, ff);
         printf("TILED_MATVEC rc=%d y0=%.6f y1=%.6f\n", rc, y[0], y[1]);
         // full expert FFN: gate/up -> silu(g)*up -> down

@@ -1,3 +1,2 @@
 [build]
-# Keep every build artifact inside I:\hexora\moteur.
 target-dir = "target"

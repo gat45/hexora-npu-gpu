@@ -5,6 +5,7 @@
 #include <string.h>
 #include <limits.h>
 #include "hexora_layout.h"
+#include "hx55_sizes.h"
 
 #define HVX_VMEMU(A) (*((const HVX_UVector *)(A)))
 
@@ -65,7 +66,7 @@ AEEResult __QAIC_IMPL(hexora_npu_matmul)(remote_handle64 h, const float* a, int 
                                          uint32 m, uint32 n, uint32 k) {
     (void)h;
     if (!a || !b || !res) return AEE_EBADPARM;
-    if (aLen < (int)(m * k) || bLen < (int)(k * n) || resLen < (int)(m * n)) return AEE_EBADPARM;
+    if (!hx55_fits_floats(m,k,aLen) || !hx55_fits_floats(k,n,bLen) || !hx55_fits_floats(m,n,resLen)) return AEE_EBADPARM;
     matmul_scalar(a, b, res, m, n, k);
     return AEE_SUCCESS;
 }
@@ -462,15 +463,13 @@ AEEResult __QAIC_IMPL(hexora_npu_slab_upload)(remote_handle64 h, const uint8* w,
                                               uint32 slot, uint32 ntiles) {
     (void)h;
     if (!w || slot >= HEXORA_NSLAB || ntiles == 0) return AEE_EBADPARM;
-    if (wLen < (int)((uint64_t)ntiles * 640u)) return AEE_EBADPARM;
-    if (g_slab_raw[slot]) {
-        free(g_slab_raw[slot]);
-        g_slab_raw[slot] = 0; g_slab_w[slot] = 0; g_slab_tiles[slot] = 0;
-    }
-    uint8_t* raw = (uint8_t*)malloc((size_t)ntiles * 640u + 128u);
+    size_t bytes;
+    if (!hx55_slab_bytes(ntiles, wLen, &bytes)) return AEE_EBADPARM;
+    uint8_t* raw = (uint8_t*)malloc(bytes + 128u);
     if (!raw) return AEE_ENOMEMORY;
     uint8_t* al = (uint8_t*)(((uintptr_t)raw + 127u) & ~(uintptr_t)127u);
-    __builtin_memcpy(al, w, (size_t)ntiles * 640u);
+    __builtin_memcpy(al, w, bytes);
+    free(g_slab_raw[slot]);
     g_slab_raw[slot] = raw;
     g_slab_w[slot] = al;
     g_slab_tiles[slot] = ntiles;
