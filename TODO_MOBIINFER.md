@@ -113,3 +113,14 @@ Source publique `ggml/src/ggml-hexagon/htp/htp-ops.h` (enum `htp_op_code`),
 - Reste : 15 tok/s non atteint ; plancher compute ~219 ms (core 70, hc 50,
   moe 61, head 16). Plan : noyaux v81/HMX 4-bit exacts, fusion command-group
   par couche, prefill batch, DFlash draft separe.
+
+
+## HX84 ? GPU/CPU/HTP sans duplication RAM (2027-01-02)
+
+Source des mesures : `hexora-beta` docs/156-HX84-GPU-CPU-HTP-TODO-20270102.md et commit moteur `Mobiinfer-Fix 40810d697e9ce5b05cc08c2b9af5d3ca4aabe55e`.
+
+- [ ] Ne pas dupliquer poids/KV en RAM : partager les buffers DMA-BUF, le GPU ne traite que des taches independantes (preparation tensorielle, dequant/repack, experts residents).
+- [ ] Mesurer le cout complet GPU : transferts DMA-BUF, fences, contention DDR avec le NPU HTP, thermique ; ne retenir que si gain net positif.
+- [ ] Corriger/r?pliquer le contrat de propriete fd DMA-BUF (fd ouvert jusqu'a liberation du buffer importe) pour tout backend GPU/Vulkan/OpenCL ajoute ici.
+- [ ] Ajouter un mode de mesure CPU idle/spin separe du temps DSP (OPPOLL 0/1/2 cote GGML, sans supprimer les synchronisations necessaires).
+- [ ] Tests physiques CPH2747 : multi-passes A/B/B/A, identite tokens, plateau memoire 100 cycles load/unload.
