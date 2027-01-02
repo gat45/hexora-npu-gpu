@@ -538,6 +538,7 @@ static int hx_dispatch_part(uint32_t* slots, uint64* versions, int count,
             }
         }
     }
+    if (g_dq_state < 0 && g_dq_worker_started) return -6;
 #endif
     return (int)hexora_npu_routed_group(g_h, slots, count, versions, count,
                                         x, embd, y, embd * count, embd, ff);
@@ -564,6 +565,7 @@ static int hx_dispatch_shared(const DenseEnt* sde, const float* sh_x, int shared
             }
         }
     }
+    if (g_dq_state < 0 && g_dq_worker_started) return -6;
     return (int)hexora_npu_dense_matvec(g_h, sde->dsp_slot, sh_x, sde->cols, sh_y,
                                         sde->rows, (uint32_t)sde->rows, (uint32_t)sde->cols,
                                         (uint32_t)sde->kind);
@@ -574,6 +576,9 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                         int count,int bytes,const float* x,int embd,int ff,float* y,
                         int shared_handle,int shared_cols,int shared_rows,
                         const float* sh_x,float* sh_y) {
+#ifdef HX_DSPQUEUE
+    if (g_dq_state < 0 && g_dq_worker_started) return -6;
+#endif
     if (!g_h || !path || !ids || !x || !y || layer<0 || layer>=layers ||
         count<1 || count>HX_ROUTES || bytes<=0 || embd<32 || ff<32 ||
         embd>INT_MAX/count || (embd&31) || (ff&31) ||
@@ -1009,6 +1014,7 @@ static int hx_group_call(const char* path,int layer,int layers,const uint32_t* i
                 }
             }
         }
+        if (g_dq_state < 0 && g_dq_worker_started) { rc=-6; break; }
 #endif
         if (rc != 0 && shared_handle < 0)
             rc=hexora_npu_routed_group(g_h,slot_part,count,version_part,count,x,embd,out_part,embd*count,embd,ff);

@@ -33,6 +33,7 @@ static uint64_t g_dqseq = 0;
 static uint64_t g_dq_calls = 0, g_dq_ok = 0, g_dq_fail = 0;
 static uint64_t g_dq_ns[8] = {0};
 static uint64_t g_dq_nops[8] = {0};
+static int g_dq_worker_started = 0, g_dq_mapped = 0;
 static int g_dq_state = 0; // 0=off, 1=ready, -1=failed
 static uint64_t dq_now_ns(void) {
     struct timespec ts;
@@ -81,6 +82,8 @@ int hexora_client_open(void) {
 static int fexp_release_all(void);
 static int dense_release_all(void);
 
+static int dq_shutdown(void);
+
 static int dq_init(void) {
     if (g_dq_state == 1) return 0;
     if (g_dq_state < 0) return -1;
@@ -92,6 +95,7 @@ static int dq_init(void) {
     if (dspqueue_export(g_dq, &qid) != 0 || hexora_npu_queue_start(g_h, qid) != 0) {
         dspqueue_close(g_dq); g_dq = NULL; g_dq_state = -1; return -1;
     }
+    g_dq_worker_started = 1;
     usleep(200000); // let the DSP worker import the queue
     g_dqbuf = rpcmem_alloc2(HEX_RPCMEM_HEAP, HEX_RPCMEM_FLAGS, HEX_DQ_BYTES);
     if (!g_dqbuf) goto fail;
@@ -99,18 +103,17 @@ static int dq_init(void) {
     g_dqfd = rpcmem_to_fd(g_dqbuf);
     if (g_dqfd < 0) goto fail;
     if (fastrpc_mmap(g_domain, g_dqfd, g_dqbuf, 0, HEX_DQ_BYTES, FASTRPC_MAP_FD) != 0) goto fail;
+    g_dq_mapped = 1;
     g_dqsize = HEX_DQ_BYTES;
     g_dq_state = 1;
     return 0;
 fail:
-    if (g_dqbuf) { rpcmem_free(g_dqbuf); g_dqbuf = NULL; }
-    g_dqfd = -1;
-    if (g_dq) { dspqueue_close(g_dq); g_dq = NULL; }
+    (void)dq_shutdown();
     g_dq_state = -1;
     return -1;
 }
 
-static void dq_shutdown(void) {
+static int dq_shutdown(void) {
     if (dspqueue_enabled() && g_dq_calls) {
         fprintf(stderr, "HEXORA_DSPQUEUE calls=%llu ok=%llu failed=%llu batch=%llu/%llums matvec=%llu/%llums grp=%llu/%llums\n",
             (unsigned long long)g_dq_calls, (unsigned long long)g_dq_ok,
@@ -119,17 +122,31 @@ static void dq_shutdown(void) {
             (unsigned long long)g_dq_nops[3], (unsigned long long)(g_dq_ns[3]/1000000ull),
             (unsigned long long)g_dq_nops[2], (unsigned long long)(g_dq_ns[2]/1000000ull));
     }
-    if (g_dq_state == 1) {
-        (void)hexora_npu_queue_stop(g_h);
-        usleep(30000);
+    g_dq_state = -1; // No more submissions while stopping.
+    if (g_dq_worker_started) {
+        if (hexora_npu_queue_stop(g_h) != 0) return -1;
+        uint32_t run = 1, msgs = 0;
+        int32_t worker_rc = 0;
+        for (unsigned attempt = 0; attempt < 200; ++attempt) {
+            if (hexora_npu_queue_status(g_h, &msgs, &worker_rc, &run) != 0) return -1;
+            if (!run) break;
+            usleep(1000);
+        }
+        if (run) return -1; // Keep mapping and handle alive; retry close.
+        g_dq_worker_started = 0;
     }
-    if (g_dqbuf) {
-        if (g_dqfd >= 0) (void)fastrpc_munmap(g_domain, g_dqfd, g_dqbuf, HEX_DQ_BYTES);
-        rpcmem_free(g_dqbuf);
+    if (g_dq_mapped) {
+        if (fastrpc_munmap(g_domain, g_dqfd, g_dqbuf, HEX_DQ_BYTES) != 0) return -1;
+        g_dq_mapped = 0;
     }
+    if (g_dq) {
+        if (dspqueue_close(g_dq) != 0) return -1;
+        g_dq = NULL;
+    }
+    if (g_dqbuf) rpcmem_free(g_dqbuf);
     g_dqbuf = NULL; g_dqfd = -1; g_dqsize = 0;
-    if (g_dq) { (void)dspqueue_close(g_dq); g_dq = NULL; }
     g_dq_state = 0;
+    return 0;
 }
 
 /* Submit one 32-byte request message referencing g_dqbuf and wait for the
@@ -156,34 +173,44 @@ static int dq_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
     ob.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
     ob.ptr = g_dqbuf;
     int rc = dspqueue_write(g_dq, 0, 1, &ob, sizeof(msg), msg, 200000);
-    if (rc != 0) return -1;
+    if (rc != 0) { g_dq_state = -1; return -1; }
     uint8_t rmsg[192];
+    const char* wait = getenv("HEXORA_DSPQUEUE_WAIT");
+    const int blocking = wait && strcmp(wait, "block") == 0;
     for (uint32_t polls = 0; polls < 2000000u; ++polls) {
         uint32_t flags = 0, nbufs = 0, mlen = 0;
         struct dspqueue_buffer rb;
         memset(&rb, 0, sizeof(rb));
-        rc = dspqueue_read_noblock(g_dq, &flags, 1, &nbufs, &rb, sizeof(rmsg), &mlen, rmsg);
+        rc = blocking ? dspqueue_read(g_dq, &flags, 1, &nbufs, &rb, sizeof(rmsg), &mlen, rmsg, 2000000u)
+                      : dspqueue_read_noblock(g_dq, &flags, 1, &nbufs, &rb, sizeof(rmsg), &mlen, rmsg);
         if (rc == 0) {
-            if (mlen < 24) return -2;
+            if (mlen != sizeof(rmsg)) { g_dq_state = -1; return -2; }
             uint64_t rseq = 0; uint32_t status = 0;
             memcpy(&rseq, rmsg, 8);
             memcpy(&status, rmsg + 24, 4);
-            if (rseq != seq || status != 1) return -3;
-            if (rsp_out) memcpy(rsp_out, rmsg, mlen < 192 ? mlen : 192);
+            if (rseq != seq) { g_dq_state = -1; return -3; }
+            if (status != 1) return -3;
+            if (rsp_out) memcpy(rsp_out, rmsg, sizeof(rmsg));
             ++g_dq_ok;
             if (op < 8) { g_dq_ns[op] += dq_now_ns() - t0; g_dq_nops[op]++; }
             return 0;
         }
-        if (rc != 0x204) return -4;
+        if (blocking || rc != 0x204) { g_dq_state = -1; return -4; }
         // Tight poll like the observed host loop; no sleep on the hot path.
+        #if defined(__aarch64__)
         if ((polls & 4095u) == 0) __asm__ volatile("yield" ::: "memory");
+        #endif
     }
+    g_dq_state = -1;
     return -5;
 }
 
 int hexora_client_close(void) {
     if (g_h != 0) {
-        dq_shutdown();
+        if (dq_shutdown() != 0) {
+            fprintf(stderr, "HEXORA_DSPQUEUE: close postponed; live queue or mapping\n");
+            return -1;
+        }
         if (!dense_release_all()) {
             fprintf(stderr, "HEXORA_DENSE: close postponed; live mapping\n");
             return -1;
@@ -477,6 +504,7 @@ int hexora_client_dense_matvec(int handle, const float* x, float* y) {
             }
         }
     }
+    if (g_dq_state < 0 && g_dq_worker_started) return -6;
 #endif
     return (int)hexora_npu_dense_matvec(g_h, e->dsp_slot, x, e->cols, y, e->rows,
                                         (uint32_t)e->rows, (uint32_t)e->cols, (uint32_t)e->kind);
@@ -1116,6 +1144,7 @@ int hexora_client_dense_batch(const int* handles,int count,const float* x,int co
             }
         }
     }
+    if (g_dq_state < 0 && g_dq_worker_started) return -6;
 #endif
     return hexora_npu_dense_batch(g_h,plan,3*count,x,cols,y,len,(uint32)dma);
 }
